@@ -6,16 +6,16 @@ use std::path::{Component, PathBuf};
 /// identical to classic Adler-32 except both accumulators start at **0**
 /// (see DepotDownloader's `Util.AdlerHash` / SteamKit `DepotChunk.AdlerHash`).
 ///
-/// [adler2] models the two accumulators as a single checksum value, so Steam's seed is just
-/// the state `(a, b) = (0, 0)`. Its 4-way-unrolled inner loop is ~3x faster than a scalar
-/// rewrite of the same recursion (measured 3.4 GB/s vs 10.8 GB/s over 1 MiB buffers), and
-/// this runs over every verified chunk of every file.
+/// [simd-adler32] models the two accumulators as a single checksum value, so Steam's seed is
+/// just `(a, b) = (0, 0)`. It selects the fastest hardware SIMD path at runtime (AVX2, SSSE3,
+/// SSE2, NEON, WASM SIMD) with a scalar fallback, and is already in our dependency graph via
+/// `zip`/`miniz_oxide`, while keeping this crate 100% `unsafe`-free.
 ///
-/// [adler2]: https://docs.rs/adler2
+/// [simd-adler32]: https://docs.rs/simd-adler32
 pub(crate) fn adler32_seed0(data: &[u8]) -> u32 {
-    let mut hash = adler2::Adler32::from_checksum(0);
-    hash.write_slice(data);
-    hash.checksum()
+    let mut hash = simd_adler32::Adler32::from_checksum(0);
+    hash.write(data);
+    hash.finish()
 }
 
 /// Lowercase hex, e.g. for chunk IDs in CDN URLs.
@@ -105,19 +105,47 @@ mod tests {
         assert_eq!((b << 16) | a, 0x11E6_0398);
     }
 
+    fn reference_adler32_seed0(data: &[u8]) -> u32 {
+        let mut a: u64 = 0;
+        let mut b: u64 = 0;
+        for &byte in data {
+            a = (a + u64::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        ((b as u32) << 16) | (a as u32)
+    }
+
     #[test]
     fn adler32_seed0_multi_nmax_span() {
         // Larger than NMAX to exercise the chunked modulo path; deterministic comparison
         // against a byte-at-a-time reference implementation.
         let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
-        let mut a: u64 = 0;
-        let mut b: u64 = 0;
-        for &byte in &data {
-            a = (a + u64::from(byte)) % 65521;
-            b = (b + a) % 65521;
+        assert_eq!(adler32_seed0(&data), reference_adler32_seed0(&data));
+    }
+
+    #[test]
+    fn adler32_seed0_simd_boundaries() {
+        // Exercise block-size (32), CHUNK_SIZE (173 * 32 = 5536), and NMAX (5552) edges.
+        let lengths = [
+            0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 5535, 5536, 5537, 5551, 5552, 5553,
+            11072, 11073, 65536,
+        ];
+        for len in lengths {
+            let data: Vec<u8> = (0..len)
+                .map(|i: usize| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8)
+                .collect();
+            assert_eq!(
+                adler32_seed0(&data),
+                reference_adler32_seed0(&data),
+                "mismatch at length {len}"
+            );
         }
-        let expected = ((b as u32) << 16) | (a as u32);
-        assert_eq!(adler32_seed0(&data), expected);
+    }
+
+    #[test]
+    fn adler32_seed0_no_overflow_with_max_bytes() {
+        let data = vec![0xFFu8; 5552 * 4 + 31];
+        assert_eq!(adler32_seed0(&data), reference_adler32_seed0(&data));
     }
 
     #[test]

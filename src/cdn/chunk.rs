@@ -200,9 +200,9 @@ fn process_into(
     // 2. Decompress by container magic, into the retained output buffer.
     let out = &mut scratch.out;
     if decrypted.starts_with(b"VSZa") {
-        decompress_vzstd(decrypted, out, &mut scratch.dctx, &chunk_err)?
+        decompress_vzstd(decrypted, expected_len, out, &mut scratch.dctx, &chunk_err)?
     } else if decrypted.starts_with(b"VZa") {
-        decompress_vzip(decrypted, out, &chunk_err)?
+        decompress_vzip(decrypted, expected_len, out, &chunk_err)?
     } else if decrypted.starts_with(b"PK\x03\x04") {
         decompress_zip(decrypted, out, &chunk_err)?
     } else {
@@ -245,6 +245,7 @@ fn process_into(
 
 fn decompress_vzstd(
     data: &[u8],
+    expected_len: u32,
     out: &mut Vec<u8>,
     dctx: &mut zstd::bulk::Decompressor<'_>,
     err: &dyn Fn(String) -> Error,
@@ -262,19 +263,26 @@ fn decompress_vzstd(
     }
     let frame = &data[8..total - 15];
     let size_decompressed =
-        u32::from_le_bytes(data[total - 11..total - 7].try_into().expect("4 bytes")) as usize;
+        u32::from_le_bytes(data[total - 11..total - 7].try_into().expect("4 bytes"));
+    if size_decompressed != expected_len {
+        return Err(err(format!(
+            "VZstd footer declares {size_decompressed} bytes, expected {expected_len}"
+        )));
+    }
+    let target = size_decompressed as usize;
 
-    // The footer declares the exact output size, so the destination is reserved to it once
-    // instead of grown by doubling through an 8 KiB `io::copy` loop - measured 1.6x faster
-    // per MiB. zstd sees `capacity`, not `len`, so a cleared buffer is reused as-is.
+    // The footer declares the exact output size (verified against the manifest above), so
+    // the destination is reserved to it once instead of grown by doubling through an 8 KiB
+    // `io::copy` loop - measured 1.6x faster per MiB. zstd sees `capacity`, not `len`, so
+    // a cleared buffer is reused as-is.
     out.clear();
-    if out.capacity() < size_decompressed {
-        out.reserve(size_decompressed);
+    if out.capacity() < target {
+        out.reserve(target);
     }
     let written = dctx
         .decompress_to_buffer(frame, &mut *out)
         .map_err(|e| err(format!("zstd decompress failed: {e}")))?;
-    if written != size_decompressed {
+    if written != target {
         return Err(err(format!(
             "zstd produced {written} bytes, footer says {size_decompressed}"
         )));
@@ -282,7 +290,12 @@ fn decompress_vzstd(
     Ok(())
 }
 
-fn decompress_vzip(data: &[u8], out: &mut Vec<u8>, err: &dyn Fn(String) -> Error) -> Result<()> {
+fn decompress_vzip(
+    data: &[u8],
+    expected_len: u32,
+    out: &mut Vec<u8>,
+    err: &dyn Fn(String) -> Error,
+) -> Result<()> {
     // header(7) + props(5) + lzma(≥1) + footer(10)
     if data.len() < 7 + 5 + 1 + 10 {
         return Err(err("VZip data too short".to_owned()));
@@ -293,12 +306,16 @@ fn decompress_vzip(data: &[u8], out: &mut Vec<u8>, err: &dyn Fn(String) -> Error
     // data[3..7] = creation timestamp or secondary CRC - meaning varies, never needed.
 
     // 5 bytes of LZMA properties: one packed lc/lp/pb byte + u32 dictionary size.
+    // Reject >= 225 before constructing `LzmaDecoder`, because `lzma-rs` asserts `pb <= 4`
+    // and panics instead of returning an error.
     let props_byte = data[7];
+    if props_byte >= 225 {
+        return Err(err(format!("invalid LZMA properties byte {props_byte}")));
+    }
     let lc = u32::from(props_byte % 9);
     let remainder = u32::from(props_byte / 9);
     let lp = remainder % 5;
     let pb = remainder / 5;
-    let dict_size = u32::from_le_bytes(data[8..12].try_into().expect("4 bytes")).max(4096);
 
     let total = data.len();
     if u16::from_le_bytes(data[total - 2..].try_into().expect("2 bytes")) != VZIP_FOOTER_LE {
@@ -310,29 +327,38 @@ fn decompress_vzip(data: &[u8], out: &mut Vec<u8>, err: &dyn Fn(String) -> Error
     if size_decompressed < 0 {
         return Err(err("VZip declares a negative output size".to_owned()));
     }
-    let size_decompressed = size_decompressed as u64;
+    let size_decompressed = size_decompressed as u32;
+    if size_decompressed != expected_len {
+        return Err(err(format!(
+            "VZip footer declares {size_decompressed} bytes, expected {expected_len}"
+        )));
+    }
+    let dict_cap = expected_len.max(4096);
+    let dict_size = u32::from_le_bytes(data[8..12].try_into().expect("4 bytes"))
+        .max(4096)
+        .min(dict_cap);
     let lzma_payload = &data[12..total - 10];
 
     use lzma_rs::decompress::raw::{LzmaDecoder, LzmaParams, LzmaProperties};
     let params = LzmaParams::new(
         LzmaProperties { lc, lp, pb },
         dict_size,
-        Some(size_decompressed),
+        Some(u64::from(size_decompressed)),
     );
-    let mut decoder =
-        LzmaDecoder::new(params, None).map_err(|e| err(format!("lzma init failed: {e}")))?;
+    let mut decoder = LzmaDecoder::new(params, Some(dict_cap as usize))
+        .map_err(|e| err(format!("lzma init failed: {e}")))?;
 
     // Appends from offset 0 through `Write`, so the retained capacity is reused for free.
     // `&[u8]` is already a `BufRead`; wrapping it in a `BufReader` would only add a copy.
     out.clear();
-    // Reserve the declared size up front (capped: the footer is not yet verified, and real
-    // chunks are ~1 MiB) so the decoder does not grow the buffer by doubling.
+    // Reserve the declared size up front (already verified against the manifest, still
+    // capped) so the decoder does not grow the buffer by doubling.
     out.reserve((size_decompressed as usize).min(16 * 1024 * 1024));
     let mut input = lzma_payload;
     decoder
         .decompress(&mut input, out)
         .map_err(|e| err(format!("lzma decompress failed: {e}")))?;
-    if out.len() as u64 != size_decompressed {
+    if out.len() != size_decompressed as usize {
         return Err(err(format!(
             "lzma produced {} bytes, footer says {size_decompressed}",
             out.len()
@@ -498,5 +524,240 @@ pub(crate) mod tests {
         let err = process_chunk(&packed, &key, content.len() as u32, 0xDEADBEEF, "c")
             .expect_err("checksum must fail");
         assert!(matches!(err, Error::Checksum { .. }));
+    }
+
+    #[test]
+    fn vzstd_rejects_short_and_corrupt_inputs() {
+        let key = [0x42; 32];
+        let content: Vec<u8> = (0..20_000u32)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 2)) & 0xFF) as u8)
+            .collect();
+        let adler = crate::util::adler32_seed0(&content);
+        let expected_len = content.len() as u32;
+        let valid = vzstd_pack(&content);
+
+        // Short payload (< 24 bytes) starting with VZstd magic.
+        let mut short = vec![0u8; 22];
+        short[..4].copy_from_slice(b"VSZa");
+        let err = process_chunk(
+            &encrypt_steam_style(&short, &key),
+            &key,
+            expected_len,
+            adler,
+            "vzstd-short",
+        )
+        .expect_err("short VZstd must fail");
+        assert!(matches!(err, Error::Chunk { .. }));
+
+        // Corrupt "zsv" footer magic.
+        let mut bad_footer = valid.clone();
+        let last = bad_footer.len() - 1;
+        bad_footer[last] ^= 0xFF;
+        let err = process_chunk(
+            &encrypt_steam_style(&bad_footer, &key),
+            &key,
+            expected_len,
+            adler,
+            "vzstd-footer",
+        )
+        .expect_err("bad VZstd footer must fail");
+        assert!(matches!(err, Error::Chunk { .. }));
+
+        // Drop the middle third of the zstd frame while preserving header and footer.
+        let frame_start = 8;
+        let frame_end = valid.len() - 15;
+        let frame_len = frame_end - frame_start;
+        let third = frame_len / 3;
+        let mut truncated_frame = Vec::new();
+        truncated_frame.extend_from_slice(&valid[..frame_start + third]);
+        truncated_frame.extend_from_slice(&valid[frame_start + third * 2..]);
+        let err = process_chunk(
+            &encrypt_steam_style(&truncated_frame, &key),
+            &key,
+            expected_len,
+            adler,
+            "vzstd-trunc-frame",
+        )
+        .expect_err("truncated zstd frame must fail");
+        assert!(matches!(err, Error::Chunk { .. }));
+
+        // Corrupt zstd frame magic byte.
+        let mut bad_magic = valid.clone();
+        bad_magic[8] ^= 0xFF;
+        let err = process_chunk(
+            &encrypt_steam_style(&bad_magic, &key),
+            &key,
+            expected_len,
+            adler,
+            "vzstd-frame-magic",
+        )
+        .expect_err("corrupt zstd frame magic must fail");
+        assert!(matches!(err, Error::Chunk { .. }));
+
+        // Bogus u32::MAX decompressed size in footer must fail cleanly without OOM.
+        let mut huge_size = valid.clone();
+        let total = huge_size.len();
+        huge_size[total - 11..total - 7].copy_from_slice(&u32::MAX.to_le_bytes());
+        let err = process_chunk(
+            &encrypt_steam_style(&huge_size, &key),
+            &key,
+            expected_len,
+            adler,
+            "vzstd-huge-size",
+        )
+        .expect_err("mismatched huge VZstd footer size must fail");
+        assert!(matches!(err, Error::Chunk { .. }));
+
+        // Flip a byte in the middle of the encrypted chunk.
+        let mut flipped = encrypt_steam_style(&valid, &key);
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0x55;
+        let err = process_chunk(&flipped, &key, expected_len, adler, "vzstd-flipped")
+            .expect_err("corrupt ciphertext must fail");
+        assert!(matches!(err, Error::Chunk { .. } | Error::Checksum { .. }));
+    }
+
+    #[test]
+    fn vzip_rejects_invalid_props_without_panicking() {
+        let key = [0x42; 32];
+        let content: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        let adler = crate::util::adler32_seed0(&content);
+        let expected_len = content.len() as u32;
+        let valid = vzip_pack(&content);
+
+        for invalid_props in [225u8, 255u8] {
+            let mut bad = valid.clone();
+            bad[7] = invalid_props;
+            let err = process_chunk(
+                &encrypt_steam_style(&bad, &key),
+                &key,
+                expected_len,
+                adler,
+                "vzip-bad-props",
+            )
+            .expect_err("invalid LZMA properties byte must return Err without panicking");
+            assert!(matches!(err, Error::Chunk { .. }));
+        }
+    }
+
+    #[test]
+    fn vzip_accepts_small_dict_size() {
+        let key = [0x42; 32];
+        // Keep content < 4096 bytes so all back-references stay valid when dict_size is raised
+        // to the 4096-byte minimum.
+        let content: Vec<u8> = (0..512u32).map(|i| ((i * 13) % 251) as u8).collect();
+        let adler = crate::util::adler32_seed0(&content);
+        let expected_len = content.len() as u32;
+        let valid = vzip_pack(&content);
+
+        for small_dict in [0u32, 1024u32] {
+            let mut tweaked = valid.clone();
+            tweaked[8..12].copy_from_slice(&small_dict.to_le_bytes());
+            let out = process_chunk(
+                &encrypt_steam_style(&tweaked, &key),
+                &key,
+                expected_len,
+                adler,
+                "vzip-small-dict",
+            )
+            .expect("small dict_size should be raised to 4096");
+            assert_eq!(out, content);
+        }
+    }
+
+    #[test]
+    fn vzip_rejects_short_and_corrupt_inputs() {
+        let key = [0x42; 32];
+        let content: Vec<u8> = (0..4096u32)
+            .map(|i| ((i.wrapping_mul(53) ^ (i >> 1)) & 0xFF) as u8)
+            .collect();
+        let adler = crate::util::adler32_seed0(&content);
+        let expected_len = content.len() as u32;
+        let valid = vzip_pack(&content);
+
+        // Short payload (< 23 bytes) starting with VZip magic.
+        let mut short = vec![0u8; 22];
+        short[..3].copy_from_slice(b"VZa");
+        let err = process_chunk(
+            &encrypt_steam_style(&short, &key),
+            &key,
+            expected_len,
+            adler,
+            "vzip-short",
+        )
+        .expect_err("short VZip must fail");
+        assert!(matches!(err, Error::Chunk { .. }));
+
+        // Corrupt "zv" footer magic.
+        let mut bad_footer = valid.clone();
+        let last = bad_footer.len() - 1;
+        bad_footer[last] ^= 0xFF;
+        let err = process_chunk(
+            &encrypt_steam_style(&bad_footer, &key),
+            &key,
+            expected_len,
+            adler,
+            "vzip-footer",
+        )
+        .expect_err("bad VZip footer must fail");
+        assert!(matches!(err, Error::Chunk { .. }));
+
+        // Negative declared size (-1).
+        let mut neg_size = valid.clone();
+        let total = neg_size.len();
+        neg_size[total - 6..total - 2].copy_from_slice(&(-1i32).to_le_bytes());
+        let err = process_chunk(
+            &encrypt_steam_style(&neg_size, &key),
+            &key,
+            expected_len,
+            adler,
+            "vzip-neg-size",
+        )
+        .expect_err("negative VZip size must fail");
+        assert!(matches!(err, Error::Chunk { .. }));
+
+        // Mismatched declared sizes (expected_len + 1 and i32::MAX).
+        for bogus_size in [(expected_len as i32) + 1, i32::MAX] {
+            let mut bad_size = valid.clone();
+            let total = bad_size.len();
+            bad_size[total - 6..total - 2].copy_from_slice(&bogus_size.to_le_bytes());
+            let err = process_chunk(
+                &encrypt_steam_style(&bad_size, &key),
+                &key,
+                expected_len,
+                adler,
+                "vzip-bad-size",
+            )
+            .expect_err("mismatched VZip footer size must fail");
+            assert!(matches!(err, Error::Chunk { .. }));
+        }
+
+        // Truncated LZMA streams: 4 bytes only, and half-truncated stream.
+        let payload_len = valid.len() - 12 - 10;
+        for keep in [4usize, payload_len / 2] {
+            let mut truncated = Vec::new();
+            truncated.extend_from_slice(&valid[..12 + keep]);
+            truncated.extend_from_slice(&valid[valid.len() - 10..]);
+            let err = process_chunk(
+                &encrypt_steam_style(&truncated, &key),
+                &key,
+                expected_len,
+                adler,
+                "vzip-trunc-stream",
+            )
+            .expect_err("truncated VZip LZMA stream must fail");
+            assert!(matches!(err, Error::Chunk { .. }));
+        }
+    }
+
+    #[test]
+    fn short_decrypted_payload_rejected_cleanly() {
+        let key = [0x42; 32];
+        for short_plain in [b"short10byt".as_slice(), b"ab".as_slice()] {
+            let packed = encrypt_steam_style(short_plain, &key);
+            let err = process_chunk(&packed, &key, 100, 0, "short-plain")
+                .expect_err("short decrypted payload must fail");
+            assert!(matches!(err, Error::Chunk { .. }));
+        }
     }
 }
