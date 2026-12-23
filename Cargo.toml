@@ -2,7 +2,7 @@
 name = "steam-depot-downloader-mod"
 version = "0.1.5"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Rust library for downloading Steam depot content with user-supplied depot keys and manifest files - embeddable in GUIs, CLIs and services alike."
 license = "GPL-2.0-only"
 repository = "https://github.com/enXov/steam-depot-downloader-mod"
@@ -23,12 +23,12 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # The chunk hand-off between reqwest and the decrypt/decompress step: `Bytes` lets a body
 # change hands without a second copy into an owned Vec.
 bytes = "1"
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
-sha1 = "0.10"
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+sha1 = "0.11"
 simd-adler32 = "0.3"
-base64 = "0.22"
-zstd = "0.13"
+base64 = "0.23"
+zstd = "0.14"
 lzma-rs = { version = "0.3", features = ["raw_decoder"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 thiserror = "2"

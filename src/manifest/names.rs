@@ -2,7 +2,7 @@
 //!
 //! Wire format per name: base64 of `AES256-ECB(key, iv) ++ AES256-CBC(key, iv, name\0, PKCS7)`.
 
-use aes::cipher::{BlockDecrypt, BlockDecryptMut, InnerIvInit, KeyInit};
+use aes::cipher::{BlockCipherDecrypt, BlockModeDecrypt, InnerIvInit, KeyInit};
 use base64::Engine;
 use cbc::cipher::block_padding::Pkcs7;
 
@@ -35,7 +35,7 @@ fn decrypt_one(cipher: &aes::Aes256, encoded: &str) -> Result<String> {
         .decode(cleaned.as_bytes())
         .map_err(|e| Error::ManifestNameDecrypt(format!("'{encoded}' is not valid base64: {e}")))?;
 
-    if blob.len() < 32 || blob.len() % 16 != 0 {
+    if blob.len() < 32 || !blob.len().is_multiple_of(16) {
         return Err(Error::ManifestNameDecrypt(format!(
             "encrypted name has invalid length {} (need a multiple of 16 with a 16-byte IV prefix)",
             blob.len()
@@ -48,7 +48,7 @@ fn decrypt_one(cipher: &aes::Aes256, encoded: &str) -> Result<String> {
 
     // Remainder: AES-256-CBC with PKCS7 padding.
     let mut plaintext = cbc::Decryptor::<aes::Aes256>::inner_iv_init(cipher.clone(), &iv.into())
-        .decrypt_padded_vec_mut::<Pkcs7>(&blob[16..])
+        .decrypt_padded_vec::<Pkcs7>(&blob[16..])
         .map_err(|e| Error::ManifestNameDecrypt(format!("CBC/PKCS7 decrypt failed: {e}")))?;
 
     // Steam NUL-terminates the name.

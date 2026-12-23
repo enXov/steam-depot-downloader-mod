@@ -98,9 +98,9 @@ pub(crate) mod tests {
     /// AES-256-encrypts `name` the way Steam does for manifests with encrypted filenames
     /// (ECB-encrypted IV prefix + CBC/PKCS7, NUL-terminated), then base64s it.
     pub(crate) fn encrypt_fixture_name(name: &str, key: &[u8; 32]) -> String {
-        use aes::cipher::{BlockEncrypt, KeyInit, KeyIvInit};
+        use aes::cipher::{BlockCipherEncrypt, KeyInit, KeyIvInit};
         use base64::Engine;
-        use cbc::cipher::BlockEncryptMut;
+        use cbc::cipher::BlockModeEncrypt;
 
         let cipher = aes::Aes256::new_from_slice(key).expect("32-byte key");
 
@@ -111,7 +111,7 @@ pub(crate) mod tests {
         let iv: [u8; 16] = [0x24; 16];
         let encrypted = cbc::Encryptor::<aes::Aes256>::new_from_slices(key, &iv)
             .expect("key/iv sizes")
-            .encrypt_padded_vec_mut::<cbc::cipher::block_padding::Pkcs7>(&plain);
+            .encrypt_padded_vec::<cbc::cipher::block_padding::Pkcs7>(&plain);
 
         let mut encrypted_iv = iv;
         cipher.encrypt_block((&mut encrypted_iv).into());

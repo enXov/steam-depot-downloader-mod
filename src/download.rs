@@ -60,10 +60,14 @@ const COPY_PARALLELISM: usize = 4;
 /// once, as a multiple of `max_downloads`, clamped to [`FILE_PARALLELISM_MIN`,
 /// `FILE_PARALLELISM_MAX`]. Without a bound every file of the depot would plan concurrently
 /// (a `spawn_blocking` storm on a 50k-file depot) and open its write handle while still
-/// queued for a download permit - enough to hit the default 1024-descriptor limit and fail
-/// the depot with EMFILE. The floor keeps enough small files queued to saturate the network.
+/// queued for a download permit - enough to hit the default 1024-descriptor limit (or 256 on
+/// macOS, where `FILE_PARALLELISM_MAX` is capped lower) and fail the depot with EMFILE. The
+/// floor keeps enough small files queued to saturate the network.
 const FILE_PARALLELISM_FACTOR: usize = 4;
 const FILE_PARALLELISM_MIN: usize = 32;
+#[cfg(target_os = "macos")]
+const FILE_PARALLELISM_MAX: usize = 64;
+#[cfg(not(target_os = "macos"))]
 const FILE_PARALLELISM_MAX: usize = 256;
 
 pub(crate) struct DownloadEngine {
@@ -127,8 +131,6 @@ struct FilePlan {
     /// Bytes of `reused_bytes` that still have to be copied into staging. Excluded from the
     /// progress seed so copied bytes are counted once, by the copy job that moves them.
     copy_bytes: u64,
-    /// The file already existed on disk (drives the `FileVerifying` progress event).
-    existed: bool,
     /// Nothing to do at all (content is provably identical to the previous install).
     skip: bool,
     /// Rebuild through a staging file instead of patching in place.
@@ -487,15 +489,15 @@ impl DownloadEngine {
 
             let mut first_error: Option<Error> = None;
             while let Some(result) = tasks.next().await {
-                if let Err(error) = result {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                        // Point every other file task at the exit; they observe the token at their
-                        // next chunk/plan boundary and unwind quickly.
-                        ctx.depot_cancel.cancel();
-                    }
-                    // Keep draining so all in-flight futures settle before we return.
+                if let Err(error) = result
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                    // Point every other file task at the exit; they observe the token at their
+                    // next chunk/plan boundary and unwind quickly.
+                    ctx.depot_cancel.cancel();
                 }
+                // Keep draining so all in-flight futures settle before we return.
             }
             if let Some(error) = first_error {
                 return Err(error);
@@ -550,29 +552,63 @@ impl DownloadEngine {
                 e.size == file.size && e.sha_content.is_some() && e.sha_content == file.sha_content
             });
 
-        // Plan (blocking: one stat of the target, then positional reads for chunk
-        // verification). The file's own chunks are moved in, not cloned.
-        let plan = {
-            let plan_input = PlanInput {
-                final_path: final_path.clone(),
-                size: file.size,
-                chunks: std::mem::take(&mut file.chunks),
-                old_chunks: old_entry.map(|e| e.chunks.clone()),
-                old_entry_matches,
-                verify_all: ctx.same_manifest,
-            };
-            tokio::task::spawn_blocking(move || plan_file(plan_input))
-                .await
-                .map_err(|e| Error::TaskFailed(e.to_string()))??
-        };
+        // One async stat decides whether this file is fresh, empty, fast-skippable, or needs
+        // blocking chunk verification - so `FileVerifying` fires *before* the disk read starts.
+        let existing_len = tokio::fs::metadata(&final_path)
+            .await
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
 
-        if plan.existed {
-            self.emit(ProgressEvent::FileVerifying {
-                depot_id: ctx.depot_id,
-                path: display_path.clone(),
-            })
-            .await;
-        }
+        let plan = if file.size == 0 || file.chunks.is_empty() {
+            match existing_len {
+                Some(0) => FilePlan {
+                    skip: true,
+                    ..FilePlan::default()
+                },
+                Some(_) => FilePlan::default(), // exists, wrong size → finalize truncates
+                None => FilePlan {
+                    fresh: true,
+                    ..FilePlan::default()
+                },
+            }
+        } else if let Some(existing_len) = existing_len {
+            // Fast path: the previous install's manifest says this file has identical content and
+            // the on-disk length agrees → skip without reading a single byte or emitting
+            // `FileVerifying`.
+            if old_entry_matches && existing_len == file.size {
+                FilePlan {
+                    skip: true,
+                    ..FilePlan::default()
+                }
+            } else {
+                self.emit(ProgressEvent::FileVerifying {
+                    depot_id: ctx.depot_id,
+                    path: display_path.clone(),
+                })
+                .await;
+
+                // Plan (blocking: positional reads for chunk verification). The file's own
+                // chunks are moved in, not cloned.
+                let plan_input = PlanInput {
+                    final_path: final_path.clone(),
+                    size: file.size,
+                    existing_len,
+                    chunks: std::mem::take(&mut file.chunks),
+                    old_chunks: old_entry.map(|e| e.chunks.clone()),
+                    verify_all: ctx.same_manifest,
+                };
+                tokio::task::spawn_blocking(move || plan_file(plan_input))
+                    .await
+                    .map_err(|e| Error::TaskFailed(e.to_string()))??
+            }
+        } else {
+            FilePlan {
+                downloads: std::mem::take(&mut file.chunks),
+                fresh: true,
+                ..FilePlan::default()
+            }
+        };
 
         self.emit(ProgressEvent::FileStarted {
             depot_id: ctx.depot_id,
@@ -700,10 +736,14 @@ impl DownloadEngine {
                     let display_path = display_path.clone();
                     let file_size = file.size;
                     async move {
-                        let permit = sem
-                            .acquire_owned()
-                            .await
-                            .map_err(|e| Error::TaskFailed(e.to_string()))?;
+                        if ctx.depot_cancel.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        let permit = tokio::select! {
+                            biased;
+                            _ = ctx.depot_cancel.cancelled() => return Err(Error::Cancelled),
+                            permit = sem.acquire_owned() => permit.map_err(|e| Error::TaskFailed(e.to_string()))?,
+                        };
                         self.download_chunk(
                             ctx,
                             ChunkJob {
@@ -900,93 +940,41 @@ impl DownloadEngine {
 struct PlanInput {
     final_path: PathBuf,
     size: u64,
+    existing_len: u64,
     /// Moved in from the file entry; the plan hands the survivors on to the downloader.
     chunks: Vec<ManifestChunk>,
     old_chunks: Option<Vec<ManifestChunk>>,
-    old_entry_matches: bool,
     verify_all: bool,
 }
 
-/// Decide, for one file, which chunks can be reused from disk and which must be downloaded.
+/// Decide, for an existing non-empty file that needs verification, which chunks can be reused
+/// from disk and which must be downloaded.
 ///
-/// Pure filesystem work - runs inside `spawn_blocking`. It also reports whether the target
-/// existed, which is the single stat the caller needs to decide between `FileVerifying` and a
-/// plain start (planning used to be handed to a second stat of the same file).
+/// Pure filesystem work - runs inside `spawn_blocking` after the caller stats the target and
+/// emits [`ProgressEvent::FileVerifying`].
 fn plan_file(input: PlanInput) -> Result<FilePlan> {
     let PlanInput {
         final_path,
         size,
+        existing_len,
         chunks,
         old_chunks,
-        old_entry_matches,
         verify_all,
     } = input;
-
-    let existing_len = std::fs::metadata(&final_path)
-        .ok()
-        .filter(|m| m.is_file())
-        .map(|m| m.len());
-    let existed = existing_len.is_some();
-
-    // Empty content file: only the length differs from "nothing".
-    if size == 0 || chunks.is_empty() {
-        return Ok(match existing_len {
-            Some(0) => FilePlan {
-                existed,
-                skip: true,
-                ..FilePlan::default()
-            },
-            Some(_) => FilePlan {
-                existed,
-                ..FilePlan::default()
-            }, // exists, wrong size → finalize truncates
-            None => FilePlan {
-                fresh: true,
-                ..FilePlan::default()
-            },
-        });
-    }
-
-    let Some(existing_len) = existing_len else {
-        return Ok(FilePlan {
-            existed,
-            downloads: chunks,
-            fresh: true,
-            ..FilePlan::default()
-        });
-    };
-
-    // Fast path: the previous install's manifest says this file has identical content and the
-    // on-disk length agrees → skip without reading a single byte.
-    if old_entry_matches && existing_len == size {
-        return Ok(FilePlan {
-            existed,
-            skip: true,
-            ..FilePlan::default()
-        });
-    }
 
     // Chunk-id reuse: when we know what the previous version looked like, reuse every on-disk
     // chunk whose (id, adler) matches a chunk of the new manifest. Chunks that moved are
     // copied into a staging file; if none moved, the file is patched in place. The rest is
     // downloaded.
-    if !verify_all {
-        if let Some(old_chunks) = &old_chunks {
-            if !old_chunks.is_empty() {
-                return plan_reuse_from_old(&final_path, size, chunks, old_chunks, existing_len)
-                    .map(|mut plan| {
-                        plan.existed = existed;
-                        plan
-                    });
-            }
-        }
+    if !verify_all
+        && let Some(old_chunks) = &old_chunks
+        && !old_chunks.is_empty()
+    {
+        return plan_reuse_from_old(&final_path, size, chunks, old_chunks, existing_len);
     }
 
     // Steam-style verification: read every chunk position and check it against the manifest.
-    plan_verify_in_place(&final_path, chunks, existing_len).map(|mut plan| {
-        plan.existed = existed;
-        plan
-    })
+    plan_verify_in_place(&final_path, chunks, existing_len)
 }
 
 fn plan_reuse_from_old(
@@ -1887,6 +1875,148 @@ mod tests {
         assert_eq!(
             std::fs::read(out.path().join("bin/ok.exe")).expect("ok.exe"),
             good_content
+        );
+    }
+
+    #[tokio::test]
+    async fn file_verifying_emitted_only_for_verified_existing_files_and_before_started() {
+        async fn collect_events(
+            out: &std::path::Path,
+            manifest: Vec<u8>,
+            addr: String,
+        ) -> (crate::DownloadReport, Vec<ProgressEvent>) {
+            let downloader = crate::DepotDownloader::builder()
+                .cdn_servers(vec![CdnServer::http(&addr).expect("address")])
+                .build()
+                .expect("downloader");
+            let request = DownloadRequest::builder()
+                .app_id(APP_ID)
+                .depots([(manifest, test_key_hex())])
+                .output_dir(out)
+                .build()
+                .expect("request");
+            let mut handle = downloader.download(request);
+            let mut events = Vec::new();
+            while let Some(event) = handle.events().recv().await {
+                let done = matches!(event, ProgressEvent::Finished { .. });
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+            let report = handle.join().await.expect("join");
+            (report, events)
+        }
+
+        let server1 = MockServer::start().await;
+        let game_v1: Vec<u8> = (0..2 * CHUNK_SIZE).map(|i| (i % 199) as u8).collect();
+        let pak: Vec<u8> = (0..CHUNK_SIZE).map(|i| (i % 61) as u8).collect();
+        let v1 = build_manifest(
+            DEPOT_ID,
+            5000,
+            &[
+                ("bin/game.exe", game_v1.clone(), 32),
+                ("data/pak.bin", pak.clone(), 0),
+                ("empty.txt", Vec::new(), 0),
+            ],
+        );
+        mount_chunks(&server1, DEPOT_ID, &chunks_with_offsets(&game_v1)).await;
+        mount_chunks(&server1, DEPOT_ID, &chunks_with_offsets(&pak)).await;
+
+        let out = tempfile::tempdir().expect("tempdir");
+
+        // 1. Fresh download: no `FileVerifying` events.
+        let (report, events) =
+            collect_events(out.path(), v1.clone(), server1.address().to_string()).await;
+        assert!(report.is_ok(), "depots: {:?}", report.depots);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ProgressEvent::FileVerifying { .. })),
+            "fresh download must not emit FileVerifying"
+        );
+
+        // 2. Same-manifest re-verify: `FileVerifying` fires before `FileStarted` for non-empty
+        //    files, and never for empty files.
+        let server2 = MockServer::start().await;
+        let (report, events) = collect_events(out.path(), v1, server2.address().to_string()).await;
+        assert!(report.is_ok(), "depots: {:?}", report.depots);
+        for name in ["bin/game.exe", "data/pak.bin"] {
+            let target = std::path::Path::new(name);
+            let verifying_idx = events
+                .iter()
+                .position(
+                    |e| matches!(e, ProgressEvent::FileVerifying { path, .. } if path == target),
+                )
+                .expect("expected FileVerifying");
+            let started_idx = events
+                .iter()
+                .position(
+                    |e| matches!(e, ProgressEvent::FileStarted { path, .. } if path == target),
+                )
+                .expect("expected FileStarted");
+            let completed_idx = events
+                .iter()
+                .position(
+                    |e| matches!(e, ProgressEvent::FileCompleted { path, .. } if path == target),
+                )
+                .expect("expected FileCompleted");
+            assert!(
+                verifying_idx < started_idx,
+                "{name}: verifying before started"
+            );
+            assert!(
+                started_idx < completed_idx,
+                "{name}: started before completed"
+            );
+        }
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                ProgressEvent::FileVerifying { path, .. } if path == std::path::Path::new("empty.txt")
+            )),
+            "empty file must not emit FileVerifying"
+        );
+
+        // 3. Update manifest: changed `game.exe` emits `FileVerifying` before `FileStarted`;
+        //    unchanged `pak.bin` is fast-skipped with no `FileVerifying`.
+        let mut game_v2 = game_v1;
+        game_v2.extend((0..CHUNK_SIZE).map(|i| (i % 71) as u8));
+        let v2 = build_manifest(
+            DEPOT_ID,
+            5001,
+            &[
+                ("bin/game.exe", game_v2.clone(), 32),
+                ("data/pak.bin", pak, 0),
+                ("empty.txt", Vec::new(), 0),
+            ],
+        );
+        let server3 = MockServer::start().await;
+        let v2_chunks = chunks_with_offsets(&game_v2);
+        let (new_chunk, new_body) = v2_chunks.last().expect("new chunk").clone();
+        mount_chunks(&server3, DEPOT_ID, &[(new_chunk, new_body)]).await;
+
+        let (report, events) = collect_events(out.path(), v2, server3.address().to_string()).await;
+        assert!(report.is_ok(), "depots: {:?}", report.depots);
+        let verifying_idx = events
+            .iter()
+            .position(|e| {
+                matches!(e, ProgressEvent::FileVerifying { path, .. } if path == std::path::Path::new("bin/game.exe"))
+            })
+            .expect("changed file must emit FileVerifying");
+        let started_idx = events
+            .iter()
+            .position(|e| {
+                matches!(e, ProgressEvent::FileStarted { path, .. } if path == std::path::Path::new("bin/game.exe"))
+            })
+            .expect("changed file must emit FileStarted");
+        assert!(verifying_idx < started_idx);
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                ProgressEvent::FileVerifying { path, .. } if path == std::path::Path::new("data/pak.bin")
+            )),
+            "fast-skipped file must not emit FileVerifying"
         );
     }
 

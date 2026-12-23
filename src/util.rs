@@ -54,6 +54,19 @@ pub(crate) fn parse_hex_key(input: &str) -> Option<[u8; 32]> {
     Some(key)
 }
 
+/// Replace characters forbidden in Windows NTFS path components (`:`, `*`, `?`, `"`, `<`, `>`, `|`,
+/// and ASCII control chars) with `_`.
+#[cfg(any(windows, test))]
+pub(crate) fn sanitize_ntfs_component(component: &str) -> String {
+    component
+        .chars()
+        .map(|c| match c {
+            ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'..='\x1f' => '_',
+            _ => c,
+        })
+        .collect()
+}
+
 /// Turn a manifest-relative path (`a/b/c.txt`, possibly with `\` separators from Windows-era
 /// manifests) into a safe relative [`PathBuf`].
 ///
@@ -62,7 +75,7 @@ pub(crate) fn parse_hex_key(input: &str) -> Option<[u8; 32]> {
 /// (the C# implementation does not sanitize; this one does).
 pub(crate) fn safe_relative_path(path: &str) -> Option<PathBuf> {
     let normalized = path.replace('\\', "/");
-    if normalized.trim().is_empty() {
+    if normalized.trim().is_empty() || normalized.contains('\0') {
         return None;
     }
 
@@ -71,14 +84,20 @@ pub(crate) fn safe_relative_path(path: &str) -> Option<PathBuf> {
         if component.is_empty() || component == "." || component == ".." {
             continue;
         }
+        #[cfg(windows)]
+        out.push(sanitize_ntfs_component(component));
+        #[cfg(not(windows))]
         out.push(component);
     }
 
-    // Reject anything that produced an absolute path or ended up empty.
-    if out.as_os_str().is_empty() || out.is_absolute() {
+    // Reject anything that produced an absolute path, a non-normal component (e.g. a Windows
+    // drive-relative prefix), or ended up empty.
+    if out.as_os_str().is_empty()
+        || out.is_absolute()
+        || !out.components().all(|c| matches!(c, Component::Normal(_)))
+    {
         return None;
     }
-    debug_assert!(out.components().all(|c| matches!(c, Component::Normal(_))));
     Some(out)
 }
 
@@ -168,6 +187,28 @@ mod tests {
                 .is_some_and(|p| p == std::path::Path::new("evil.txt"))
         );
         assert!(safe_relative_path("").is_none());
-        assert!(safe_relative_path("..").is_none_or(|p| p.as_os_str() != ".."));
+        assert!(safe_relative_path("   ").is_none());
+        assert!(safe_relative_path(".").is_none());
+        assert!(safe_relative_path("..").is_none());
+        assert!(safe_relative_path("/").is_none());
+        assert!(safe_relative_path("\\").is_none());
+        assert!(safe_relative_path("///..///").is_none());
+        assert!(safe_relative_path("./..").is_none());
+        assert!(safe_relative_path("a\0b").is_none());
+    }
+
+    #[test]
+    fn sanitize_ntfs_component_replaces_illegal_characters() {
+        assert_eq!(
+            sanitize_ntfs_component("normal_file.txt"),
+            "normal_file.txt"
+        );
+        assert_eq!(
+            sanitize_ntfs_component("foo:bar?baz*qux"),
+            "foo_bar_baz_qux"
+        );
+        assert_eq!(sanitize_ntfs_component("a<b\"c>d|e"), "a_b_c_d_e");
+        assert_eq!(sanitize_ntfs_component("C:evil.txt"), "C_evil.txt");
+        assert_eq!(sanitize_ntfs_component("a\x01b"), "a_b");
     }
 }

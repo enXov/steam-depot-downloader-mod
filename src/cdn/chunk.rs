@@ -15,7 +15,7 @@
 use std::cell::RefCell;
 use std::io::{Cursor, Read};
 
-use aes::cipher::{BlockDecrypt, BlockDecryptMut, KeyInit, KeyIvInit};
+use aes::cipher::{BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit};
 use cbc::cipher::block_padding::Pkcs7;
 
 use crate::error::{Error, Result};
@@ -169,7 +169,7 @@ fn process_into(
         reason,
     };
 
-    if raw.len() < 32 || (raw.len() - 16) % 16 != 0 {
+    if raw.len() < 32 || !(raw.len() - 16).is_multiple_of(16) {
         return Err(chunk_err(format!(
             "downloaded {} bytes; not a valid encrypted chunk",
             raw.len()
@@ -189,7 +189,7 @@ fn process_into(
     plain.extend_from_slice(&raw[16..]);
     let decrypted_len = cbc::Decryptor::<aes::Aes256>::new_from_slices(depot_key, &iv)
         .expect("key/iv sizes")
-        .decrypt_padded_mut::<Pkcs7>(plain)
+        .decrypt_padded::<Pkcs7>(plain)
         .map_err(|_| ChunkFailure {
             kind: ChunkFailureKind::Decrypt,
             error: chunk_err("CBC decrypt failed (wrong depot key?)".to_owned()),
@@ -392,8 +392,8 @@ pub(crate) mod tests {
     //! sure [`process_chunk`] comes back to the original bytes - for all three containers.
 
     use super::*;
-    use aes::cipher::BlockEncrypt;
-    use cbc::cipher::BlockEncryptMut;
+    use aes::cipher::BlockCipherEncrypt;
+    use cbc::cipher::BlockModeEncrypt;
     use lzma_rs::compress::{Options as LzmaOptions, UnpackedSize};
 
     #[derive(Clone, Copy)]
@@ -457,7 +457,7 @@ pub(crate) mod tests {
         {
             let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut zipped));
             writer
-                .start_file::<_, ()>("chunk", zip::write::FileOptions::default())
+                .start_file("chunk", zip::write::SimpleFileOptions::default())
                 .expect("zip entry");
             writer.write_all(content).expect("zip write");
             writer.finish().expect("zip finish");
@@ -476,7 +476,7 @@ pub(crate) mod tests {
 
         let encrypted = cbc::Encryptor::<aes::Aes256>::new_from_slices(key, &iv)
             .expect("key/iv sizes")
-            .encrypt_padded_vec_mut::<Pkcs7>(data);
+            .encrypt_padded_vec::<Pkcs7>(data);
 
         let mut out = encrypted_iv.to_vec();
         out.extend_from_slice(&encrypted);
