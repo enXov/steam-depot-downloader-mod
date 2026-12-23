@@ -1,6 +1,6 @@
 [package]
 name = "steam-depot-downloader-mod"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Rust library for downloading Steam depot content with user-supplied depot keys and manifest files - embeddable in GUIs, CLIs and services alike."
@@ -19,7 +19,7 @@ prost = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "io-util", "time", "macros"] }
 tokio-util = "0.7"
 futures = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 # The chunk hand-off between reqwest and the decrypt/decompress step: `Bytes` lets a body
 # change hands without a second copy into an owned Vec.
 bytes = "1"

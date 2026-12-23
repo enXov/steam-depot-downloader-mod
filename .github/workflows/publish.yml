@@ -1,51 +1,180 @@
-# Publishes the crate to crates.io on every push to main: the patch version is bumped
-# automatically, so every commit to main becomes a release. The version-bump commit is pushed
-# back to main (and skipped as a trigger), so the repository always reflects what is live.
+# Publishes the crate to crates.io on every push to main, on a weekly schedule,
+# and on manual dispatch.
+#
+# - On push to main: validates (fmt, clippy, unit tests, doctests, live Steam
+#   CDN tests) WITHOUT mutating dependencies, then resolves the release version
+#   from live crates.io, publishes, and pushes `chore(release): v<NEW>`.
+# - On weekly schedule or manual workflow_dispatch: runs `./.github/scripts/update.sh`
+#   (cargo upgrade --incompatible + cargo update + fmt + clippy + tests + live
+#   Steam CDN tests). Releases only if Cargo.toml or Cargo.lock changed.
+#
+# Versioning compares Cargo.toml against the live crates.io sparse index:
+# - if Cargo.toml is strictly higher (e.g. a manual 0.2.0 bump), that exact
+#   version is published;
+# - otherwise, the live crates.io patch version is incremented by +1.
+#
+# Release commits are pushed back to main only after `cargo publish` succeeds
+# (and are skipped as push triggers), so the repository always reflects what is live.
 
 name: publish
 
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: "23 18 * * SUN" # Sundays at 18:23 UTC (offset after steam-protobuf-rs)
+  workflow_dispatch:
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
 
 permissions:
-  contents: write # push the version-bump commit back to main
+  contents: write # push the release commit back to main
 
 jobs:
   publish:
-    # Don't re-trigger on this workflow's own version-bump commits.
-    if: "!startsWith(github.event.head_commit.message, 'chore(release)')"
+    # Don't re-trigger on this workflow's own release commits.
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release)')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
-      # Gate the release on the same checks run locally.
-      - name: Format
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Tests
-        run: cargo test
-
-      - name: Bump patch version
+      - name: Validate
+        if: github.event_name == 'push'
         run: |
-          CURRENT=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          NEW="${CURRENT%.*}.$((${CURRENT##*.} + 1))"
-          sed -i "s/^version = \"$CURRENT\"/version = \"$NEW\"/" Cargo.toml
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo test --test live_download -- --ignored
+          echo "SHOULD_PUBLISH=true" >> "$GITHUB_ENV"
+
+      - uses: taiki-e/install-action@v2
+        if: github.event_name != 'push'
+        with:
+          tool: cargo-edit
+
+      - name: Update dependencies and validate
+        if: github.event_name != 'push'
+        run: ./.github/scripts/update.sh
+
+      - name: Check for dependency changes
+        if: github.event_name != 'push'
+        run: |
+          if ! git diff --quiet Cargo.toml Cargo.lock; then
+            echo "Dependency updates detected; proceeding to release."
+            echo "SHOULD_PUBLISH=true" >> "$GITHUB_ENV"
+          else
+            echo "Dependencies are already up to date; skipping release."
+            echo "SHOULD_PUBLISH=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Resolve version from live crates.io
+        if: env.SHOULD_PUBLISH == 'true'
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import urllib.error
+          import urllib.request
+
+          cargo_path = pathlib.Path("Cargo.toml")
+          text = cargo_path.read_text(encoding="utf-8")
+
+          pkg_match = re.search(r"(?ms)^\[package\]\s*(.*?)(?=^\[|\Z)", text)
+          if not pkg_match:
+              raise SystemExit("Could not find [package] section in Cargo.toml")
+          pkg_section = pkg_match.group(1)
+
+          name_match = re.search(r'(?m)^name\s*=\s*"([^"]+)"', pkg_section)
+          ver_match = re.search(r'(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"', pkg_section)
+          if not name_match or not ver_match:
+              raise SystemExit("Could not parse package name/version from Cargo.toml")
+
+          name = name_match.group(1)
+          local = tuple(int(ver_match.group(i)) for i in (1, 2, 3))
+
+          lower = name.lower()
+          if len(lower) == 1:
+              index_path = f"1/{lower}"
+          elif len(lower) == 2:
+              index_path = f"2/{lower}"
+          elif len(lower) == 3:
+              index_path = f"3/{lower[0]}/{lower}"
+          else:
+              index_path = f"{lower[:2]}/{lower[2:4]}/{lower}"
+
+          url = f"https://index.crates.io/{index_path}"
+          req = urllib.request.Request(
+              url,
+              headers={"User-Agent": f"{name}-ci"},
+          )
+
+          live = (0, 0, 0)
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  for raw_line in resp:
+                      line = raw_line.decode("utf-8").strip()
+                      if not line:
+                          continue
+                      vers = json.loads(line).get("vers", "")
+                      m = re.match(r"^(\d+)\.(\d+)\.(\d+)$", vers)
+                      if m:
+                          parsed = tuple(int(m.group(i)) for i in (1, 2, 3))
+                          if parsed > live:
+                              live = parsed
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
+
+          if local > live:
+              new = local
+          else:
+              new = (live[0], live[1], live[2] + 1)
+
+          local_s = ".".join(map(str, local))
+          live_s = ".".join(map(str, live))
+          new_s = ".".join(map(str, new))
+          print(f"local={local_s} live={live_s} -> releasing {new_s}")
+
+          if new != local:
+              new_pkg_section = re.sub(
+                  r'(?m)^(version\s*=\s*")\d+\.\d+\.\d+(")',
+                  rf"\g<1>{new_s}\g<2>",
+                  pkg_section,
+                  count=1,
+              )
+              text = text[: pkg_match.start(1)] + new_pkg_section + text[pkg_match.end(1) :]
+              cargo_path.write_text(text, encoding="utf-8")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"NEW_VERSION={new_s}\n")
+          PY
           cargo update -w
-          echo "NEW_VERSION=$NEW" >> "$GITHUB_ENV"
 
-      - name: Commit the bump
+      - name: Commit release changes
+        if: env.SHOULD_PUBLISH == 'true'
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock
-          git commit -m "chore(release): v$NEW_VERSION"
-          git push
+          if ! git diff --quiet Cargo.toml Cargo.lock; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml Cargo.lock
+            git commit -m "chore(release): v$NEW_VERSION"
+            echo "HAS_COMMIT=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_COMMIT=false" >> "$GITHUB_ENV"
+          fi
 
       - name: Publish
+        if: env.SHOULD_PUBLISH == 'true'
         run: cargo publish --token "${{ secrets.CRATES_IO_TOKEN }}"
+
+      - name: Push release commit
+        if: env.SHOULD_PUBLISH == 'true' && env.HAS_COMMIT == 'true'
+        run: git push
