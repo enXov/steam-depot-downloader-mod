@@ -250,9 +250,17 @@ impl DownloadEngine {
         let app_id = self.request.app_id;
 
         // 1. CDN servers: explicit override (tests / LAN caches) or Steam's public directory.
-        let servers = match &self.server_override {
-            Some(servers) => servers.as_ref().clone(),
-            None => directory::fetch_servers(&self.http).await?,
+        if self.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let servers = if let Some(servers) = &self.server_override {
+            servers.as_ref().clone()
+        } else {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(Error::Cancelled),
+                res = directory::fetch_servers(&self.http) => res?,
+            }
         };
         let client = CdnClient::new(self.http.clone(), servers, app_id)?;
         self.emit(ProgressEvent::ServerListLoaded {
@@ -260,13 +268,14 @@ impl DownloadEngine {
         })
         .await;
 
-        // 2. Output directory + state. Stale staging leftovers from a crashed run are dropped -
-        //    staging content is always rebuilt from scratch.
+        // 2. Output directory + state. Each run allocates its own locked staging subdirectory
+        //    (cleaned up on drop) and prunes unlocked leftovers from crashed runs, so concurrent
+        //    runs sharing the same output_dir never clobber one another.
         tokio::fs::create_dir_all(&self.request.output_dir)
             .await
             .map_err(Error::io_path(&self.request.output_dir))?;
         let mut state = StateStore::load(&self.request.output_dir);
-        state.clear_staging()?;
+        let staging = state.create_run_staging()?;
 
         // 3. Depots sequentially (as in DepotDownloader); parallelism happens within a depot.
         // `depots` is moved out so each `ManifestSource` is consumed without cloning.
@@ -277,7 +286,10 @@ impl DownloadEngine {
                 return Err(Error::Cancelled);
             }
 
-            match self.download_depot(&client, &state, spec).await {
+            match self
+                .download_depot(&client, &state, staging.path(), spec)
+                .await
+            {
                 Ok(outcome) => {
                     let error = state
                         .commit_depot(
@@ -354,6 +366,7 @@ impl DownloadEngine {
         &self,
         client: &CdnClient,
         state: &StateStore,
+        staging_dir: &Path,
         spec: DepotSpec,
     ) -> std::result::Result<DepotOutcome, DepotFailure> {
         let before_ids = |error: Error| DepotFailure {
@@ -439,12 +452,21 @@ impl DownloadEngine {
 
             // Each content file is consumed by exactly one task, so its chunk list can be
             // *moved* into the plan instead of cloned - a large depot's chunk metadata never
-            // gets duplicated just to cross a `spawn_blocking` boundary.
-            let content_files: Vec<ManifestFile> = manifest
-                .into_files()
-                .into_iter()
-                .filter(|f| !f.is_directory() && !f.is_symlink())
-                .collect();
+            // gets duplicated just to cross a `spawn_blocking` boundary. Symlinks are separated
+            // and created *after* content files settle so no content write can ever follow a
+            // newly created symlink (and on Windows target existence lets us pick file vs dir).
+            let mut content_files: Vec<ManifestFile> = Vec::new();
+            let mut symlinks: Vec<ManifestFile> = Vec::new();
+            for file in manifest.into_files() {
+                if file.is_directory() {
+                    continue;
+                }
+                if file.is_symlink() {
+                    symlinks.push(file);
+                } else {
+                    content_files.push(file);
+                }
+            }
             let files_total = content_files.len();
             let bytes_total: u64 = content_files.iter().map(|f| f.size).sum();
 
@@ -462,7 +484,7 @@ impl DownloadEngine {
                 client,
                 depot_id,
                 key,
-                staging_dir: state.staging_dir(),
+                staging_dir: staging_dir.to_path_buf(),
                 same_manifest,
                 old_by_path,
                 depot_cancel: self.cancel.child_token(),
@@ -501,6 +523,34 @@ impl DownloadEngine {
             }
             if let Some(error) = first_error {
                 return Err(error);
+            }
+
+            // 6. Symlinks (e.g. Linux `.so` version links, macOS `.framework` bundles).
+            //    Created after all content files settle; targets are strictly contained inside
+            //    `output_dir` so a manifest can never point a symlink outside the install root.
+            for link in symlinks {
+                if self.cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let Some(raw_target) = link.link_target.as_deref() else {
+                    continue;
+                };
+                let rel = util::safe_relative_path(&link.path).ok_or_else(|| {
+                    Error::Manifest(format!(
+                        "unsafe or empty symlink path '{}' in manifest",
+                        link.path
+                    ))
+                })?;
+                let target = util::safe_symlink_target(&rel, raw_target).ok_or_else(|| {
+                    Error::Manifest(format!(
+                        "unsafe symlink target '{raw_target}' for '{}' in manifest",
+                        link.path
+                    ))
+                })?;
+                let final_path = self.request.output_dir.join(&rel);
+                tokio::task::spawn_blocking(move || create_symlink(&final_path, &target))
+                    .await
+                    .map_err(|e| Error::TaskFailed(e.to_string()))??;
             }
 
             Ok(DepotOutcome {
@@ -780,6 +830,7 @@ impl DownloadEngine {
             let write_path = write_path.clone();
             let is_staging = plan.staging;
             let size = file.size;
+            #[cfg(all(unix, not(target_os = "android")))]
             let exec = file.is_executable();
             let final_path = final_path.clone();
             // Every chunk and copy future has settled and dropped its share, so this task
@@ -803,15 +854,9 @@ impl DownloadEngine {
                     std::fs::rename(&write_path, &final_path)
                         .map_err(Error::io_path(&final_path))?;
                 }
-                #[cfg(unix)]
+                #[cfg(all(unix, not(target_os = "android")))]
                 if exec {
-                    use std::os::unix::fs::PermissionsExt;
-                    let meta =
-                        std::fs::metadata(&final_path).map_err(Error::io_path(&final_path))?;
-                    let mut perms = meta.permissions();
-                    perms.set_mode(perms.mode() | 0o111);
-                    std::fs::set_permissions(&final_path, perms)
-                        .map_err(Error::io_path(&final_path))?;
+                    set_executable_bit(&final_path)?;
                 }
                 Ok(())
             })
@@ -1127,6 +1172,102 @@ fn plan_verify_in_place(
     })
 }
 
+/// Create (or update) a symlink at `final_path` pointing to `target`.
+///
+/// Idempotent when the existing link already points to `target`. On platforms or filesystems
+/// where symlink creation is disallowed (unprivileged Windows without Developer Mode, Android
+/// shared storage over FUSE/exFAT, FAT32/exFAT external drives), permission/unsupported errors
+/// are tolerated instead of failing the whole depot.
+fn create_symlink(final_path: &Path, target: &Path) -> Result<()> {
+    if let Some(parent) = final_path.parent() {
+        std::fs::create_dir_all(parent).map_err(Error::io_path(parent))?;
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(final_path) {
+        if meta.file_type().is_symlink() {
+            if std::fs::read_link(final_path).ok().as_deref() == Some(target) {
+                return Ok(());
+            }
+            #[cfg(windows)]
+            {
+                if meta.is_dir() {
+                    std::fs::remove_dir(final_path).map_err(Error::io_path(final_path))?;
+                } else {
+                    std::fs::remove_file(final_path).map_err(Error::io_path(final_path))?;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                std::fs::remove_file(final_path).map_err(Error::io_path(final_path))?;
+            }
+        } else if meta.is_file() {
+            std::fs::remove_file(final_path).map_err(Error::io_path(final_path))?;
+        }
+    }
+
+    #[cfg(unix)]
+    let res = std::os::unix::fs::symlink(target, final_path);
+
+    #[cfg(windows)]
+    let res = {
+        let is_dir = final_path
+            .parent()
+            .is_some_and(|parent| parent.join(target).is_dir());
+        if is_dir {
+            std::os::windows::fs::symlink_dir(target, final_path)
+        } else {
+            std::os::windows::fs::symlink_file(target, final_path)
+        }
+    };
+
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if is_tolerated_symlink_error(&e) => Ok(()),
+        Err(e) => Err(Error::io_path(final_path)(e)),
+    }
+}
+
+fn is_tolerated_symlink_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(1314) {
+        // ERROR_PRIVILEGE_NOT_HELD: unprivileged Windows without Developer Mode.
+        return true;
+    }
+    false
+}
+
+/// Apply POSIX executable bits (`+x`) on desktop Unix targets.
+///
+/// Skipped on Android (shared storage mounts via FUSE/sdcardfs/exFAT forbid `chmod` with `EPERM`,
+/// and desktop depot executables aren't run natively there). On Linux/macOS, `PermissionDenied` and
+/// `Unsupported` are tolerated so downloads targeting FAT32/exFAT/SMB external drives do not fail
+/// a depot over mode bits after the file itself was written cleanly.
+#[cfg(all(unix, not(target_os = "android")))]
+fn set_executable_bit(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path).map_err(Error::io_path(path))?;
+    let mut perms = meta.permissions();
+    perms.set_mode(perms.mode() | 0o111);
+    match std::fs::set_permissions(path, perms) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(Error::io_path(path)(e)),
+    }
+}
+
 /// Flat, collision-free staging file name for a manifest-relative path.
 fn staging_name(rel: &Path) -> PathBuf {
     PathBuf::from(format!(
@@ -1201,6 +1342,15 @@ mod tests {
     }
 
     fn build_manifest(depot_id: u32, gid: u64, files: &[(&str, Vec<u8>, u32)]) -> Vec<u8> {
+        build_manifest_with_symlinks(depot_id, gid, files, &[])
+    }
+
+    fn build_manifest_with_symlinks(
+        depot_id: u32,
+        gid: u64,
+        files: &[(&str, Vec<u8>, u32)],
+        symlinks: &[(&str, &str)],
+    ) -> Vec<u8> {
         use crate::manifest::parse::{EOF_MAGIC, METADATA_MAGIC, PAYLOAD_MAGIC, SIGNATURE_MAGIC};
         use steam_protobuf_rs::content_manifest_payload::FileMapping;
         use steam_protobuf_rs::{
@@ -1227,6 +1377,17 @@ mod tests {
                 sha_content: Some(util::sha1(content).to_vec()),
                 chunks,
                 linktarget: None,
+            });
+        }
+        for (name, target) in symlinks {
+            mappings.push(FileMapping {
+                filename: Some((*name).to_owned()),
+                size: Some(0),
+                flags: Some(crate::manifest::flags::SYMLINK),
+                sha_filename: Some(vec![0; 20]),
+                sha_content: None,
+                chunks: Vec::new(),
+                linktarget: Some((*target).to_owned()),
             });
         }
 
@@ -2065,5 +2226,299 @@ mod tests {
         let err = handle.join().await.expect_err("must be cancelled");
         assert!(matches!(err, Error::Cancelled), "was: {err}");
         let _ = content;
+    }
+
+    #[tokio::test]
+    async fn take_events_keeps_handle_alive_for_join() {
+        let server = MockServer::start().await;
+        let content: Vec<u8> = (0..CHUNK_SIZE).map(|i| (i % 131) as u8).collect();
+        let manifest = build_manifest(DEPOT_ID, 6000, &[("bin/app.bin", content.clone(), 0)]);
+        mount_chunks(&server, DEPOT_ID, &chunks_with_offsets(&content)).await;
+
+        let out = tempfile::tempdir().expect("tempdir");
+        let downloader = crate::DepotDownloader::builder()
+            .cdn_servers(vec![
+                CdnServer::http(server.address().to_string().as_str()).expect("address"),
+            ])
+            .build()
+            .expect("downloader");
+        let request = DownloadRequest::builder()
+            .app_id(APP_ID)
+            .depots([(manifest, test_key_hex())])
+            .output_dir(out.path())
+            .build()
+            .expect("request");
+
+        let mut handle = downloader.download(request);
+        let mut rx = handle
+            .take_events()
+            .expect("first take_events returns Some");
+        assert!(
+            handle.take_events().is_none(),
+            "second take_events must return None"
+        );
+
+        let collector = tokio::spawn(async move {
+            let mut saw_finished = false;
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, ProgressEvent::Finished { .. }) {
+                    saw_finished = true;
+                }
+            }
+            saw_finished
+        });
+
+        let report = handle.join().await.expect("join must succeed");
+        assert!(report.is_ok(), "depots: {:?}", report.depots);
+        assert!(collector.await.expect("collector"), "must observe Finished");
+        assert_eq!(
+            std::fs::read(out.path().join("bin/app.bin")).expect("app.bin"),
+            content
+        );
+    }
+
+    /// Headless CLIs and services frequently call `.download(req).join().await` without draining
+    /// `events()`. A depot emitting more than the 4096-event channel capacity must never deadlock.
+    #[tokio::test]
+    async fn join_without_draining_events_does_not_deadlock() {
+        let server = MockServer::start().await;
+        let names: Vec<String> = (0..2_500).map(|i| format!("empty_{i}.txt")).collect();
+        let entries: Vec<(&str, Vec<u8>, u32)> = names
+            .iter()
+            .map(|name| (name.as_str(), Vec::new(), 0))
+            .collect();
+        let manifest = build_manifest(DEPOT_ID, 6001, &entries);
+
+        let out = tempfile::tempdir().expect("tempdir");
+        let downloader = crate::DepotDownloader::builder()
+            .cdn_servers(vec![
+                CdnServer::http(server.address().to_string().as_str()).expect("address"),
+            ])
+            .build()
+            .expect("downloader");
+        let request = DownloadRequest::builder()
+            .app_id(APP_ID)
+            .depots([(manifest, test_key_hex())])
+            .output_dir(out.path())
+            .build()
+            .expect("request");
+
+        let report =
+            tokio::time::timeout(Duration::from_secs(15), downloader.download(request).join())
+                .await
+                .expect("join without draining events must not deadlock")
+                .expect("join");
+        assert!(report.is_ok(), "depots: {:?}", report.depots);
+        assert_eq!(report.depots[0].files, 2_500);
+    }
+
+    #[tokio::test]
+    async fn concurrent_downloads_into_same_output_dir_succeed() {
+        let server = MockServer::start().await;
+        let a_v1: Vec<u8> = (0..2 * CHUNK_SIZE).map(|i| (i % 193) as u8).collect();
+        let b_v1: Vec<u8> = (0..2 * CHUNK_SIZE).map(|i| (i % 197) as u8).collect();
+        mount_chunks(&server, 481, &chunks_with_offsets(&a_v1)).await;
+        mount_chunks(&server, 482, &chunks_with_offsets(&b_v1)).await;
+
+        let out = tempfile::tempdir().expect("tempdir");
+        let downloader = crate::DepotDownloader::builder()
+            .cdn_servers(vec![
+                CdnServer::http(server.address().to_string().as_str()).expect("address"),
+            ])
+            .build()
+            .expect("downloader");
+
+        // Pre-install v1 of both depots.
+        let req_init = DownloadRequest::builder()
+            .app_id(APP_ID)
+            .depots([
+                (
+                    build_manifest(481, 7000, &[("a.bin", a_v1.clone(), 0)]),
+                    test_key_hex(),
+                ),
+                (
+                    build_manifest(482, 7001, &[("b.bin", b_v1.clone(), 0)]),
+                    test_key_hex(),
+                ),
+            ])
+            .output_dir(out.path())
+            .build()
+            .expect("init req");
+        assert!(
+            downloader
+                .download(req_init)
+                .join()
+                .await
+                .expect("init")
+                .is_ok()
+        );
+
+        // Now run two separate v2 updates concurrently against the SAME output_dir, both
+        // shifting chunk offsets so both actively use staging directories at the same time.
+        let mut a_v2: Vec<u8> = (0..CHUNK_SIZE).map(|i| (i % 31) as u8).collect();
+        a_v2.extend_from_slice(&a_v1);
+        let mut b_v2: Vec<u8> = (0..CHUNK_SIZE).map(|i| (i % 37) as u8).collect();
+        b_v2.extend_from_slice(&b_v1);
+        mount_chunks(&server, 481, &chunks_with_offsets(&a_v2)[..1]).await;
+        mount_chunks(&server, 482, &chunks_with_offsets(&b_v2)[..1]).await;
+
+        let req_a = DownloadRequest::builder()
+            .app_id(APP_ID)
+            .depots([(
+                build_manifest(481, 7010, &[("a.bin", a_v2.clone(), 0)]),
+                test_key_hex(),
+            )])
+            .output_dir(out.path())
+            .build()
+            .expect("req a");
+        let req_b = DownloadRequest::builder()
+            .app_id(APP_ID)
+            .depots([(
+                build_manifest(482, 7011, &[("b.bin", b_v2.clone(), 0)]),
+                test_key_hex(),
+            )])
+            .output_dir(out.path())
+            .build()
+            .expect("req b");
+
+        let (res_a, res_b) = tokio::join!(
+            downloader.download(req_a).join(),
+            downloader.download(req_b).join()
+        );
+        assert!(res_a.expect("run a").is_ok());
+        assert!(res_b.expect("run b").is_ok());
+        assert_eq!(std::fs::read(out.path().join("a.bin")).expect("a"), a_v2);
+        assert_eq!(std::fs::read(out.path().join("b.bin")).expect("b"), b_v2);
+
+        let state = StateStore::load(out.path());
+        assert_eq!(state.installed_gid(481), Some(7010));
+        assert_eq!(state.installed_gid(482), Some(7011));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinks_are_created_and_updated() {
+        let server = MockServer::start().await;
+        let lib_v1 = b"shared-lib-v1".to_vec();
+        let lib_v2 = b"shared-lib-v2".to_vec();
+        mount_chunks(&server, DEPOT_ID, &chunks_with_offsets(&lib_v1)).await;
+        mount_chunks(&server, DEPOT_ID, &chunks_with_offsets(&lib_v2)).await;
+
+        let out = tempfile::tempdir().expect("tempdir");
+        let v1 = build_manifest_with_symlinks(
+            DEPOT_ID,
+            8000,
+            &[("lib/libfoo.so.1", lib_v1.clone(), 0)],
+            &[
+                ("lib/libfoo.so", "libfoo.so.1"),
+                ("bin/alias", "../lib/libfoo.so.1"),
+            ],
+        );
+        let report = run_download(
+            out.path(),
+            v1,
+            &test_key_hex(),
+            server.address().to_string(),
+        )
+        .await;
+        assert!(report.is_ok(), "depots: {:?}", report.depots);
+        assert_eq!(
+            std::fs::read_link(out.path().join("lib/libfoo.so")).expect("read_link"),
+            Path::new("libfoo.so.1")
+        );
+        assert_eq!(
+            std::fs::read(out.path().join("lib/libfoo.so")).expect("read through link"),
+            lib_v1
+        );
+        assert_eq!(
+            std::fs::read_link(out.path().join("bin/alias")).expect("read_link alias"),
+            Path::new("../lib/libfoo.so.1")
+        );
+
+        // Update manifest retargets the symlink to v2.
+        let v2 = build_manifest_with_symlinks(
+            DEPOT_ID,
+            8001,
+            &[("lib/libfoo.so.2", lib_v2.clone(), 0)],
+            &[("lib/libfoo.so", "libfoo.so.2")],
+        );
+        let report = run_download(
+            out.path(),
+            v2,
+            &test_key_hex(),
+            server.address().to_string(),
+        )
+        .await;
+        assert!(report.is_ok(), "depots: {:?}", report.depots);
+        assert_eq!(
+            std::fs::read_link(out.path().join("lib/libfoo.so")).expect("updated link"),
+            Path::new("libfoo.so.2")
+        );
+        assert_eq!(
+            std::fs::read(out.path().join("lib/libfoo.so")).expect("read updated link"),
+            lib_v2
+        );
+    }
+
+    #[tokio::test]
+    async fn escaping_symlink_target_is_rejected() {
+        let server = MockServer::start().await;
+        let manifest = build_manifest_with_symlinks(
+            DEPOT_ID,
+            8002,
+            &[],
+            &[("bin/escape", "../../etc/passwd")],
+        );
+
+        let out = tempfile::tempdir().expect("tempdir");
+        let report = run_download(
+            out.path(),
+            manifest,
+            &test_key_hex(),
+            server.address().to_string(),
+        )
+        .await;
+        assert!(
+            report.has_failures(),
+            "escaping symlink must fail the depot"
+        );
+        assert!(
+            std::fs::symlink_metadata(out.path().join("bin/escape")).is_err(),
+            "escaping symlink must never be created"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_during_server_discovery_returns_cancelled() {
+        let out = tempfile::tempdir().expect("tempdir");
+        let manifest = build_manifest(DEPOT_ID, 9000, &[("readme.txt", Vec::new(), 0)]);
+        // No cdn_servers override -> engine would hit Steam's public directory unless cancelled.
+        let downloader = crate::DepotDownloader::new().expect("downloader");
+        let request = DownloadRequest::builder()
+            .app_id(APP_ID)
+            .depots([(manifest, test_key_hex())])
+            .output_dir(out.path())
+            .build()
+            .expect("request");
+
+        let handle = downloader.download(request);
+        handle.cancel();
+        let err = handle.join().await.expect_err("must be cancelled");
+        assert!(matches!(err, Error::Cancelled), "was: {err}");
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn set_executable_bit_applies_exec_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("tool");
+        std::fs::write(&file, b"#!/bin/sh\n").expect("write");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+        set_executable_bit(&file).expect("set_executable_bit");
+        let mode = std::fs::metadata(&file).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o111, 0o111);
     }
 }

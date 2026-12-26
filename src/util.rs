@@ -1,6 +1,6 @@
 //! Small shared helpers.
 
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Adler-32 variant used by Steam everywhere depot data is concerned:
 /// identical to classic Adler-32 except both accumulators start at **0**
@@ -54,9 +54,9 @@ pub(crate) fn parse_hex_key(input: &str) -> Option<[u8; 32]> {
     Some(key)
 }
 
-/// Replace characters forbidden in Windows NTFS path components (`:`, `*`, `?`, `"`, `<`, `>`, `|`,
-/// and ASCII control chars) with `_`.
-#[cfg(any(windows, test))]
+/// Replace characters forbidden in Windows NTFS and Android shared-storage (FUSE/VFAT/exFAT)
+/// path components (`:`, `*`, `?`, `"`, `<`, `>`, `|`, and ASCII control chars) with `_`.
+#[cfg(any(windows, target_os = "android", test))]
 pub(crate) fn sanitize_ntfs_component(component: &str) -> String {
     component
         .chars()
@@ -84,9 +84,9 @@ pub(crate) fn safe_relative_path(path: &str) -> Option<PathBuf> {
         if component.is_empty() || component == "." || component == ".." {
             continue;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "android"))]
         out.push(sanitize_ntfs_component(component));
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "android")))]
         out.push(component);
     }
 
@@ -96,6 +96,63 @@ pub(crate) fn safe_relative_path(path: &str) -> Option<PathBuf> {
         || out.is_absolute()
         || !out.components().all(|c| matches!(c, Component::Normal(_)))
     {
+        return None;
+    }
+    Some(out)
+}
+
+/// Validate a manifest symlink target relative to `link_rel` (an already-sanitized relative
+/// path under `output_dir`).
+///
+/// Rejects empty targets, NUL bytes, absolute paths, Windows drive prefixes, and any relative
+/// `..` traversal that would escape `output_dir`.
+pub(crate) fn safe_symlink_target(link_rel: &Path, target: &str) -> Option<PathBuf> {
+    let normalized = target.replace('\\', "/");
+    if normalized.trim().is_empty() || normalized.contains('\0') || normalized.starts_with('/') {
+        return None;
+    }
+
+    // Reject Windows drive-letter prefixes (e.g. `C:foo`, `C:/foo`) on every platform so a
+    // Windows-crafted manifest cannot create surprising targets anywhere.
+    let first_seg = normalized.split('/').next().unwrap_or_default();
+    if first_seg.len() >= 2
+        && first_seg.as_bytes()[0].is_ascii_alphabetic()
+        && first_seg.as_bytes()[1] == b':'
+    {
+        return None;
+    }
+
+    // Lexical containment check starting at `link_rel`'s parent directory depth.
+    let mut depth = link_rel
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count()
+        })
+        .unwrap_or(0);
+
+    let mut out = PathBuf::new();
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            if depth == 0 {
+                return None;
+            }
+            depth -= 1;
+            out.push("..");
+        } else {
+            depth += 1;
+            #[cfg(any(windows, target_os = "android"))]
+            out.push(sanitize_ntfs_component(segment));
+            #[cfg(not(any(windows, target_os = "android")))]
+            out.push(segment);
+        }
+    }
+
+    if out.as_os_str().is_empty() || out.is_absolute() {
         return None;
     }
     Some(out)
@@ -210,5 +267,39 @@ mod tests {
         assert_eq!(sanitize_ntfs_component("a<b\"c>d|e"), "a_b_c_d_e");
         assert_eq!(sanitize_ntfs_component("C:evil.txt"), "C_evil.txt");
         assert_eq!(sanitize_ntfs_component("a\x01b"), "a_b");
+    }
+
+    #[test]
+    fn safe_symlink_targets() {
+        let p = std::path::Path::new;
+        assert_eq!(
+            safe_symlink_target(p("lib/libfoo.so"), "libfoo.so.1").as_deref(),
+            Some(p("libfoo.so.1"))
+        );
+        assert_eq!(
+            safe_symlink_target(p("bin/tool"), "../lib/tool").as_deref(),
+            Some(p("../lib/tool"))
+        );
+        assert_eq!(
+            safe_symlink_target(p("bin/tool"), "..\\lib\\tool").as_deref(),
+            Some(p("../lib/tool"))
+        );
+        assert_eq!(
+            safe_symlink_target(p("Contents/Frameworks/A.framework/Versions/Current"), "A")
+                .as_deref(),
+            Some(p("A"))
+        );
+
+        // Escapes, absolutes, drives, and empties are rejected.
+        assert!(safe_symlink_target(p("app"), "../outside").is_none());
+        assert!(safe_symlink_target(p("bin/app"), "../../outside").is_none());
+        assert!(safe_symlink_target(p("bin/app"), "/etc/passwd").is_none());
+        assert!(safe_symlink_target(p("bin/app"), "\\etc\\passwd").is_none());
+        assert!(safe_symlink_target(p("bin/app"), "C:/Windows/System32").is_none());
+        assert!(safe_symlink_target(p("bin/app"), "C:evil").is_none());
+        assert!(safe_symlink_target(p("bin/app"), "").is_none());
+        assert!(safe_symlink_target(p("bin/app"), "   ").is_none());
+        assert!(safe_symlink_target(p("bin/app"), "a\0b").is_none());
+        assert!(safe_symlink_target(p("bin/app"), ".").is_none());
     }
 }

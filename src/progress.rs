@@ -154,6 +154,7 @@ impl Drop for DownloadHandle {
 /// Handle for a running download: event stream + cancellation + final result.
 pub struct DownloadHandle {
     events: mpsc::Receiver<ProgressEvent>,
+    events_taken: bool,
     cancel: CancellationToken,
     task: Option<tokio::task::JoinHandle<Result<DownloadReport>>>,
 }
@@ -166,6 +167,7 @@ impl DownloadHandle {
     ) -> Self {
         DownloadHandle {
             events,
+            events_taken: false,
             cancel,
             task: Some(task),
         }
@@ -178,8 +180,15 @@ impl DownloadHandle {
 
     /// Move the event stream out - handy when a separate task should drain events while the
     /// handle stays with you for `cancel()`/`join()`.
-    pub fn take_events(mut self) -> mpsc::Receiver<ProgressEvent> {
-        std::mem::replace(&mut self.events, mpsc::channel(1).1)
+    ///
+    /// Returns `None` if the event stream was already taken.
+    pub fn take_events(&mut self) -> Option<mpsc::Receiver<ProgressEvent>> {
+        if self.events_taken {
+            return None;
+        }
+        self.events_taken = true;
+        let (_tx, closed_rx) = mpsc::channel(1);
+        Some(std::mem::replace(&mut self.events, closed_rx))
     }
 
     /// Clone the cancellation token - e.g. so a UI layer can wire a cancel button from
@@ -205,6 +214,14 @@ impl DownloadHandle {
     /// Failing depots are reflected in the report (`report.failed()`); `Err` is reserved for
     /// whole-run failures (cancelled, no CDN servers, …).
     pub async fn join(mut self) -> Result<DownloadReport> {
+        // `join` consumes `self`, so if the caller did not move the stream out via
+        // `take_events()`, nobody can ever read from `self.events` again. Drop the real
+        // receiver before awaiting so the engine's `events.send(..).await` calls never
+        // deadlock on a full buffer when a CLI or service skips progress events.
+        if !self.events_taken {
+            let (_tx, closed_rx) = mpsc::channel(1);
+            drop(std::mem::replace(&mut self.events, closed_rx));
+        }
         let task = self
             .task
             .take()

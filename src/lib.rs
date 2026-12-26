@@ -203,14 +203,28 @@ impl DepotDownloaderBuilder {
 
     /// Build the client.
     pub fn build(self) -> Result<DepotDownloader> {
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .connect_timeout(self.connect_timeout)
             .timeout(self.request_timeout)
             .user_agent(concat!(
                 "steam-depot-downloader-mod/",
                 env!("CARGO_PKG_VERSION")
-            ))
-            .build()?;
+            ));
+
+        #[cfg(target_os = "android")]
+        let builder = {
+            // `reqwest`'s default `rustls-platform-verifier` panics on Android unless the host
+            // app wires up JNI context initialization and a companion Gradle dependency. Passing
+            // Mozilla's bundled root CAs via `tls_certs_only` bypasses the platform verifier so
+            // the crate works zero-config on Android too.
+            let certs = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .map(|cert| reqwest::Certificate::from_der(cert.as_ref()))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            builder.tls_certs_only(certs)
+        };
+
+        let http = builder.build()?;
 
         Ok(DepotDownloader {
             http,

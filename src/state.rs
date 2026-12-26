@@ -10,8 +10,10 @@
 //! └── staging/                           in-flight files (chunk reuse downloads)
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +22,15 @@ use crate::util;
 
 pub(crate) const STATE_DIR_NAME: &str = ".DepotDownloader";
 const STATE_FILE_NAME: &str = "depots.json";
+const STATE_LOCK_NAME: &str = ".state.lock";
+const RUN_STAGING_PREFIX: &str = "run-";
+const RUN_LOCK_NAME: &str = ".lock";
+
+static UNIQUE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// In-process registry of currently live per-run staging directories, backing up OS file locks
+/// on filesystems (e.g. FUSE/NFS/exFAT) where `flock` may be unsupported or a no-op.
+static ACTIVE_STAGING_DIRS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -35,6 +46,37 @@ struct DepotState {
     updated_unix: u64,
 }
 
+/// RAII handle for one download run's isolated staging directory:
+/// `<output_dir>/.DepotDownloader/staging/run-<pid>-<seq>/`.
+///
+/// Each run gets its own directory and holds an exclusive lock on `.lock` inside it so
+/// concurrent runs targeting the same `output_dir` never collide or delete each other's
+/// in-flight staging files. Dropping the guard releases the lock and removes the directory;
+/// leftovers from a crashed process (unlocked automatically by the OS) are pruned on the next
+/// run.
+pub(crate) struct RunStaging {
+    dir: PathBuf,
+    lock: Option<std::fs::File>,
+}
+
+impl RunStaging {
+    pub(crate) fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for RunStaging {
+    fn drop(&mut self) {
+        // Drop the lock handle before deleting the directory (required on Windows, where an
+        // open file prevents removing its parent directory).
+        drop(self.lock.take());
+        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Ok(mut active) = ACTIVE_STAGING_DIRS.lock() {
+            active.remove(&self.dir);
+        }
+    }
+}
+
 /// Per-output-directory state. Cheap to construct; mutations go through
 /// [`StateStore::commit_depot`], which is only called after a depot fully succeeded.
 pub(crate) struct StateStore {
@@ -48,10 +90,7 @@ impl StateStore {
     /// performance, never correctness).
     pub(crate) fn load(output_dir: &Path) -> Self {
         let root = output_dir.join(STATE_DIR_NAME);
-        let state = std::fs::read(root.join(STATE_FILE_NAME))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let state = load_state_file(&root);
         StateStore { root, state }
     }
 
@@ -84,22 +123,75 @@ impl StateStore {
         std::fs::create_dir_all(self.staging_dir()).map_err(Error::io_path(self.staging_dir()))
     }
 
-    /// Wipe and recreate the staging directory. Called at the start of every run: staging
-    /// content is never meaningful across runs, and a crashed run must not leave partial
-    /// files behind that could ever be confused with real downloads.
-    pub(crate) fn clear_staging(&self) -> Result<()> {
-        if self.staging_dir().exists() {
-            std::fs::remove_dir_all(self.staging_dir())
-                .map_err(Error::io_path(self.staging_dir()))?;
+    /// Allocate an isolated staging directory for one download run and prune any stale staging
+    /// directories left behind by crashed runs.
+    ///
+    /// Safe to call concurrently from multiple tasks or processes sharing the same `output_dir`:
+    /// live sibling runs hold both an in-process registration and an exclusive `.lock` file and
+    /// are never touched.
+    pub(crate) fn create_run_staging(&self) -> Result<RunStaging> {
+        self.ensure_dirs()?;
+        // Serialize pruning + creating & locking our run dir against sibling runs starting at
+        // the exact same moment so neither can observe the other's directory before its `.lock`
+        // is acquired.
+        let _state_lock = acquire_exclusive_lock(&self.root.join(STATE_LOCK_NAME));
+        self.prune_stale_staging();
+
+        let seq = UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = self
+            .staging_dir()
+            .join(format!("{RUN_STAGING_PREFIX}{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(Error::io_path(&dir))?;
+        let lock = acquire_exclusive_lock(&dir.join(RUN_LOCK_NAME));
+        if let Ok(mut active) = ACTIVE_STAGING_DIRS.lock() {
+            active.insert(dir.clone());
         }
-        self.ensure_dirs()
+        Ok(RunStaging { dir, lock })
+    }
+
+    fn prune_stale_staging(&self) {
+        let Ok(entries) = std::fs::read_dir(self.staging_dir()) else {
+            return;
+        };
+        let active_snapshot: HashSet<PathBuf> = ACTIVE_STAGING_DIRS
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if active_snapshot.contains(&path) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+
+            if ft.is_dir() && name.starts_with(RUN_STAGING_PREFIX) {
+                let lock_path = path.join(RUN_LOCK_NAME);
+                let Ok(file) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                else {
+                    continue;
+                };
+                if file.try_lock().is_ok() {
+                    // No live process or task holds this run's lock -> leftover from a crash.
+                    drop(file);
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
     }
 
     /// Record a fully completed depot: persist the manifest (plus `.sha` sidecar for
     /// DepotDownloader interop), remove stale manifests for that depot, update `depots.json`.
     ///
-    /// All writes go through tmp-file + rename so a crash mid-commit cannot corrupt state;
-    /// state is simply never written for failed downloads.
+    /// Serialized with a lock file and reloaded before merging so concurrent runs targeting
+    /// different depots in the same `output_dir` never clobber each other's state. All writes
+    /// go through unique tmp-file + rename so a crash mid-commit cannot corrupt state; state is
+    /// simply never written for failed downloads.
     pub(crate) fn commit_depot(
         &mut self,
         depot_id: u32,
@@ -107,6 +199,7 @@ impl StateStore {
         manifest_bytes: &[u8],
     ) -> Result<()> {
         self.ensure_dirs()?;
+        let _state_lock = acquire_exclusive_lock(&self.root.join(STATE_LOCK_NAME));
 
         let manifest_path = self.manifest_cache_path(depot_id, gid);
         write_atomic(&manifest_path, manifest_bytes)?;
@@ -131,8 +224,11 @@ impl StateStore {
             }
         }
 
-        self.state.version = 1;
-        self.state.depots.insert(
+        // Reload from disk under the lock before merging so sibling depots committed by a
+        // concurrent run are preserved.
+        let mut latest = load_state_file(&self.root);
+        latest.version = 1;
+        latest.depots.insert(
             depot_id.to_string(),
             DepotState {
                 gid,
@@ -140,11 +236,33 @@ impl StateStore {
             },
         );
 
-        let json = serde_json::to_vec_pretty(&self.state)
+        let json = serde_json::to_vec_pretty(&latest)
             .map_err(|e| Error::TaskFailed(format!("failed to serialize state: {e}")))?;
         write_atomic(&self.root.join(STATE_FILE_NAME), &json)?;
+        self.state = latest;
         Ok(())
     }
+}
+
+fn load_state_file(root: &Path) -> StateFile {
+    std::fs::read(root.join(STATE_FILE_NAME))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Best-effort exclusive file lock. Returns `None` if the underlying filesystem does not
+/// support file locking (so downloads on exotic FUSE/network mounts still proceed).
+fn acquire_exclusive_lock(path: &Path) -> Option<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
 }
 
 fn now_unix() -> u64 {
@@ -155,9 +273,18 @@ fn now_unix() -> u64 {
 }
 
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
+    let seq = UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(std::ffi::OsString::from)
+        .unwrap_or_else(|| std::ffi::OsString::from("state"));
+    tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
     std::fs::write(&tmp, contents).map_err(Error::io_path(&tmp))?;
-    std::fs::rename(&tmp, path).map_err(Error::io_path(path))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::io_path(path)(err));
+    }
     Ok(())
 }
 
@@ -212,5 +339,63 @@ mod tests {
         .expect("write garbage");
         let store = StateStore::load(dir.path());
         assert_eq!(store.installed_gid(731), None);
+    }
+
+    #[test]
+    fn concurrent_staging_dirs_are_isolated_and_cleaned_on_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::load(dir.path());
+
+        let staging_a = store.create_run_staging().expect("staging a");
+        let path_a = staging_a.path().to_path_buf();
+        let file_a = path_a.join("in_flight.tmp");
+        std::fs::write(&file_a, b"run a bytes").expect("write a");
+
+        // Starting a sibling run on the same output_dir must not touch run A's staging files.
+        let staging_b = store.create_run_staging().expect("staging b");
+        let path_b = staging_b.path().to_path_buf();
+        assert_ne!(path_a, path_b);
+        assert_eq!(std::fs::read(&file_a).expect("still there"), b"run a bytes");
+
+        drop(staging_a);
+        assert!(!path_a.exists(), "dropped run's staging dir is cleaned up");
+        assert!(path_b.exists(), "sibling run's staging dir stays alive");
+
+        drop(staging_b);
+        assert!(!path_b.exists());
+    }
+
+    #[test]
+    fn stale_unlocked_staging_dir_is_pruned_on_next_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::load(dir.path());
+        store.ensure_dirs().expect("dirs");
+
+        // Simulate a crashed process that left an unlocked run-* staging directory behind.
+        let stale = store.staging_dir().join("run-999999-0");
+        std::fs::create_dir_all(&stale).expect("mkdir stale");
+        std::fs::write(stale.join(RUN_LOCK_NAME), b"").expect("lock file");
+        std::fs::write(stale.join("partial.tmp"), b"garbage").expect("partial");
+
+        let _active = store.create_run_staging().expect("new staging");
+        assert!(
+            !stale.exists(),
+            "stale crashed staging dir should be pruned"
+        );
+    }
+
+    #[test]
+    fn concurrent_commit_depot_preserves_sibling_depots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Both stores load before either commits (mirroring two concurrent runs).
+        let mut store_a = StateStore::load(dir.path());
+        let mut store_b = StateStore::load(dir.path());
+
+        store_a.commit_depot(731, 10, b"m1").expect("commit a");
+        store_b.commit_depot(732, 20, b"m2").expect("commit b");
+
+        let reloaded = StateStore::load(dir.path());
+        assert_eq!(reloaded.installed_gid(731), Some(10));
+        assert_eq!(reloaded.installed_gid(732), Some(20));
     }
 }
