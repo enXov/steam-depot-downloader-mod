@@ -10,9 +10,9 @@
 //! | stage                   | cost                        | treatment |
 //! |-------------------------|-----------------------------|-----------|
 //! | chunk fetch             | network-bound               | `max_downloads`-wide semaphore; repeated chunks of a file fetched once |
-//! | decrypt + decompress    | CPU, per chunk              | thread-local scratch buffers + a retained zstd `DCtx` |
+//! | decrypt + decompress    | CPU, per chunk              | CPU-bounded worker gate + download-scoped scratch pool (buffers + zstd `DCtx`) |
 //! | chunk verify/write      | small                       | positional I/O through `Arc<File>` - no mutex |
-//! | file plan (verify run)  | disk + CPU                  | one `spawn_blocking` per file, one stat per file, offset-ordered reads |
+//! | file plan (verify run)  | disk + CPU                  | bounded blocking I/O pool, one stat per file, offset-ordered reads |
 //! | chunk reuse copy        | disk, can be many GB        | skipped when offsets are unchanged; else coalesced runs, a pool of blocking tasks |
 //!
 //! Reuse semantics (exactly what the crate docs promise):
@@ -55,6 +55,37 @@ const COPY_STRIDE: u64 = 4 * 1024 * 1024;
 /// bottleneck there, not the CDN, so this is independent of `max_downloads` and small: an
 /// update that reuses most of the old install moves real gigabytes through it.
 const COPY_PARALLELISM: usize = 4;
+
+/// Bounds concurrent filesystem blocking ops (`metadata`, `plan_file`, `File::create`,
+/// `finalize`). Without this gate, opening/stating dozens of files at once bursts into Tokio's
+/// blocking thread pool (default limit 512), spawning hundreds of OS threads and glibc malloc
+/// arenas for work that a small pool finishes in milliseconds.
+const FILE_IO_PARALLELISM_MIN: usize = 4;
+const FILE_IO_PARALLELISM_MAX: usize = 8;
+
+/// Bounds concurrent CPU-heavy chunk decode tasks (AES-256 + zstd/lzma + Adler-32 + `pwrite`).
+/// Capped to available CPU cores (clamped here) and `max_downloads` so neither Tokio's blocking
+/// pool nor [`chunk::ScratchPool`] grows beyond what the CPU can actually utilize.
+const CHUNK_PROCESS_PARALLELISM_MIN: usize = 2;
+const CHUNK_PROCESS_PARALLELISM_MAX: usize = 16;
+
+fn available_cores() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+}
+
+/// Compute `(io_parallelism, process_parallelism)` from the host core count and caller's
+/// `max_downloads`, clamped so neither low-core devices nor high-core servers over-allocate
+/// blocking threads or scratch buffers.
+fn blocking_parallelism(cores: usize, max_downloads: usize) -> (usize, usize) {
+    let io_parallelism = cores.clamp(FILE_IO_PARALLELISM_MIN, FILE_IO_PARALLELISM_MAX);
+    let process_parallelism = cores
+        .clamp(CHUNK_PROCESS_PARALLELISM_MIN, CHUNK_PROCESS_PARALLELISM_MAX)
+        .min(max_downloads)
+        .max(1);
+    (io_parallelism, process_parallelism)
+}
 
 /// How many files may be in flight (planning, holding an open handle, waiting on chunks) at
 /// once, as a multiple of `max_downloads`, clamped to [`FILE_PARALLELISM_MIN`,
@@ -115,6 +146,12 @@ struct DepotCtx<'a> {
     downloads_sem: Arc<Semaphore>,
     /// Caps concurrent chunk-reuse copies (see [`COPY_PARALLELISM`]).
     copies_sem: Arc<Semaphore>,
+    /// Caps concurrent filesystem blocking ops (see [`FILE_IO_PARALLELISM_MAX`]).
+    io_sem: Arc<Semaphore>,
+    /// Caps concurrent chunk decode/verify/write tasks (see [`CHUNK_PROCESS_PARALLELISM_MAX`]).
+    process_sem: Arc<Semaphore>,
+    /// Scoped scratch buffer pool reused across chunk workers and freed when the depot ends.
+    scratch_pool: Arc<chunk::ScratchPool>,
     /// Caps files in flight (see [`FILE_PARALLELISM_FACTOR`]).
     files_sem: Semaphore,
 }
@@ -480,6 +517,8 @@ impl DownloadEngine {
 
             // 5. Files concurrently; network concurrency is capped by the semaphore.
             let copy_parallelism = self.request.max_downloads.min(COPY_PARALLELISM);
+            let (io_parallelism, process_parallelism) =
+                blocking_parallelism(available_cores(), self.request.max_downloads);
             let ctx = DepotCtx {
                 client,
                 depot_id,
@@ -493,6 +532,9 @@ impl DownloadEngine {
                 depot_bytes_total: bytes_total,
                 downloads_sem: Arc::new(Semaphore::new(self.request.max_downloads)),
                 copies_sem: Arc::new(Semaphore::new(copy_parallelism)),
+                io_sem: Arc::new(Semaphore::new(io_parallelism)),
+                process_sem: Arc::new(Semaphore::new(process_parallelism)),
+                scratch_pool: Arc::new(chunk::ScratchPool::new()),
                 files_sem: Semaphore::new(
                     self.request
                         .max_downloads
@@ -604,11 +646,21 @@ impl DownloadEngine {
 
         // One async stat decides whether this file is fresh, empty, fast-skippable, or needs
         // blocking chunk verification - so `FileVerifying` fires *before* the disk read starts.
-        let existing_len = tokio::fs::metadata(&final_path)
-            .await
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| m.len());
+        let existing_len = {
+            let _io_permit = ctx
+                .io_sem
+                .acquire()
+                .await
+                .map_err(|e| Error::TaskFailed(e.to_string()))?;
+            if ctx.depot_cancel.is_cancelled() || self.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            tokio::fs::metadata(&final_path)
+                .await
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+        };
 
         let plan = if file.size == 0 || file.chunks.is_empty() {
             match existing_len {
@@ -640,6 +692,13 @@ impl DownloadEngine {
 
                 // Plan (blocking: positional reads for chunk verification). The file's own
                 // chunks are moved in, not cloned.
+                let io_permit = Arc::clone(&ctx.io_sem)
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| Error::TaskFailed(e.to_string()))?;
+                if ctx.depot_cancel.is_cancelled() || self.cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
                 let plan_input = PlanInput {
                     final_path: final_path.clone(),
                     size: file.size,
@@ -648,9 +707,12 @@ impl DownloadEngine {
                     old_chunks: old_entry.map(|e| e.chunks.clone()),
                     verify_all: ctx.same_manifest,
                 };
-                tokio::task::spawn_blocking(move || plan_file(plan_input))
-                    .await
-                    .map_err(|e| Error::TaskFailed(e.to_string()))??
+                tokio::task::spawn_blocking(move || {
+                    let _permit = io_permit;
+                    plan_file(plan_input)
+                })
+                .await
+                .map_err(|e| Error::TaskFailed(e.to_string()))??
             }
         } else {
             FilePlan {
@@ -693,10 +755,18 @@ impl DownloadEngine {
 
         // Prepare the write target (blocking).
         let file_handle: Arc<std::fs::File> = {
+            let io_permit = Arc::clone(&ctx.io_sem)
+                .acquire_owned()
+                .await
+                .map_err(|e| Error::TaskFailed(e.to_string()))?;
+            if ctx.depot_cancel.is_cancelled() || self.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             let write_path = write_path.clone();
             let fresh = plan.staging || plan.fresh;
             let size = file.size;
             let opened = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+                let _permit = io_permit;
                 if let Some(parent) = write_path.parent() {
                     std::fs::create_dir_all(parent).map_err(Error::io_path(parent))?;
                 }
@@ -827,6 +897,10 @@ impl DownloadEngine {
         // Finalize (blocking): correct the length, swap staging over the final path,
         // apply executable bits.
         {
+            let io_permit = Arc::clone(&ctx.io_sem)
+                .acquire_owned()
+                .await
+                .map_err(|e| Error::TaskFailed(e.to_string()))?;
             let write_path = write_path.clone();
             let is_staging = plan.staging;
             let size = file.size;
@@ -840,6 +914,7 @@ impl DownloadEngine {
             let handle = file_handle;
             debug_assert_eq!(Arc::strong_count(&handle), 1);
             tokio::task::spawn_blocking(move || -> Result<()> {
+                let _permit = io_permit;
                 {
                     let meta = handle.metadata().map_err(Error::Io)?;
                     if meta.len() != size {
@@ -899,19 +974,33 @@ impl DownloadEngine {
         // for each copy it fetches until one is good - a corrupt response from one server is
         // retried on the next instead of failing the depot. The body is moved into the
         // blocking task and handed to the chunk pipeline as a slice: no second copy of the
-        // chunk, and the pipeline reuses this thread's scratch buffers.
+        // chunk, and the pipeline reuses a bounded scratch pool scoped to this depot.
         let key = ctx.key;
         let len_uncompressed = chunk.len_uncompressed;
         let adler32 = chunk.adler32;
         let offsets: Arc<[u64]> = std::iter::once(chunk.offset).chain(extra_offsets).collect();
         let copies = offsets.len() as u64;
+        let process_sem = Arc::clone(&ctx.process_sem);
+        let scratch_pool = Arc::clone(&ctx.scratch_pool);
         let process = |raw: bytes::Bytes| {
             let handle = Arc::clone(&file_handle);
             let offsets = Arc::clone(&offsets);
             let chunk_hex = chunk_hex.clone();
+            let process_sem = Arc::clone(&process_sem);
+            let scratch_pool = Arc::clone(&scratch_pool);
             async move {
+                let process_permit =
+                    process_sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| chunk::ChunkFailure {
+                            kind: chunk::ChunkFailureKind::Local,
+                            error: Error::TaskFailed(e.to_string()),
+                        })?;
                 tokio::task::spawn_blocking(move || {
+                    let _permit = process_permit;
                     chunk::process_chunk_at(
+                        &scratch_pool,
                         &raw,
                         &key,
                         len_uncompressed,
@@ -2520,5 +2609,21 @@ mod tests {
         set_executable_bit(&file).expect("set_executable_bit");
         let mode = std::fs::metadata(&file).expect("meta").permissions().mode();
         assert_eq!(mode & 0o111, 0o111);
+    }
+
+    #[test]
+    fn blocking_parallelism_scales_and_clamps_across_core_counts() {
+        // Low-core / mobile devices stay bounded and never drop to 0.
+        assert_eq!(blocking_parallelism(1, 1), (4, 1));
+        assert_eq!(blocking_parallelism(2, 8), (4, 2));
+        assert_eq!(blocking_parallelism(4, 8), (4, 4));
+        // Typical desktop / phone.
+        assert_eq!(blocking_parallelism(8, 8), (8, 8));
+        assert_eq!(blocking_parallelism(12, 24), (8, 12));
+        // Caller-imposed low `max_downloads` caps chunk workers even on many-core hosts.
+        assert_eq!(blocking_parallelism(128, 4), (8, 4));
+        // High-core servers clamp both pools instead of spawning 100+ blocking threads.
+        assert_eq!(blocking_parallelism(64, 32), (8, 16));
+        assert_eq!(blocking_parallelism(128, 64), (8, 16));
     }
 }

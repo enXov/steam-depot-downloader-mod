@@ -12,8 +12,8 @@
 //!   zip   = regular PK zip archive with exactly one entry
 //! ```
 
-use std::cell::RefCell;
 use std::io::{Cursor, Read};
+use std::sync::Mutex;
 
 use aes::cipher::{BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit};
 use cbc::cipher::block_padding::Pkcs7;
@@ -24,17 +24,16 @@ use crate::util;
 const VZSTD_MAGIC_LE: u32 = 0x615A_5356; // bytes "VSZa"
 const VZIP_FOOTER_LE: u16 = 0x767A; // bytes "zv"
 
-/// Per-thread scratch state for [`process_chunk`].
+/// Reusable per-worker scratch state for [`process_chunk_at`].
 ///
-/// Chunk processing runs once per chunk on `spawn_blocking` threads; without reuse, every
-/// chunk of a depot would allocate and free the same multi-megabyte buffers (AES-CBC
-/// plaintext, decompressed output) plus a fresh zstd decompression context. The state is
-/// thread-local, so it needs no locking and consecutive chunks on the same blocking thread
-/// keep their allocations, their `DCtx`, and their cache warmth.
-///
-/// Downsides are on purpose: it is only reachable from [`process_chunk`]'s
-/// `thread_local!` access, the buffers are never `Send`, and the `DCtx` is dropped with the
-/// thread that created it.
+/// Without reuse, every chunk of a depot would allocate and free the same multi-megabyte
+/// buffers (AES-CBC plaintext, decompressed output) plus a fresh zstd decompression context.
+/// Instances live inside a download-scoped [`ScratchPool`] rather than `thread_local!`: Tokio's
+/// blocking pool can temporarily grow to many OS threads across mixed I/O work, and pinning a
+/// multi-megabyte buffer to every blocking thread would retain hundreds of MiB until those
+/// threads idle-exit (a real hazard in long-lived GUIs and on Android). With a scoped pool, at
+/// most as many scratch states as concurrent chunk workers are ever allocated, and every byte is
+/// freed as soon as the depot finishes.
 struct ChunkScratch {
     /// AES-CBC plaintext - the still container-framed payload, grown to fit and retained.
     plain: Vec<u8>,
@@ -54,8 +53,43 @@ impl ChunkScratch {
     }
 }
 
-thread_local! {
-    static CHUNK_SCRATCH: RefCell<ChunkScratch> = RefCell::new(ChunkScratch::new());
+/// Download-scoped pool of reusable [`ChunkScratch`] instances.
+///
+/// The mutex is only held for an O(1) `Vec::pop` / `Vec::push` around each ~1 MiB chunk, so
+/// contention is negligible while total memory stays bounded to the active chunk worker count
+/// and is reclaimed immediately when the pool drops.
+#[derive(Default)]
+pub(crate) struct ScratchPool {
+    items: Mutex<Vec<ChunkScratch>>,
+}
+
+impl ScratchPool {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn checkout(&self) -> ChunkScratch {
+        self.items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(ChunkScratch::new)
+    }
+
+    fn checkin(&self, scratch: ChunkScratch) {
+        self.items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(scratch);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
 }
 
 /// Why a downloaded chunk could not be turned into file content, classified for the CDN retry
@@ -102,21 +136,17 @@ pub(crate) fn process_chunk(
     expected_adler32: u32,
     chunk_id_hex: &str,
 ) -> Result<Vec<u8>> {
-    CHUNK_SCRATCH.with(|scratch| {
-        let mut scratch = scratch.borrow_mut();
-        process_into(
-            &mut scratch,
-            raw,
-            depot_key,
-            expected_len,
-            expected_adler32,
-            chunk_id_hex,
-        )
-        .map_err(|failure| failure.error)?;
-        // The scratch buffer is sized exactly right from the container, so this is the last
-        // allocation its capacity ever pays for.
-        Ok(scratch.out.clone())
-    })
+    let mut scratch = ChunkScratch::new();
+    process_into(
+        &mut scratch,
+        raw,
+        depot_key,
+        expected_len,
+        expected_adler32,
+        chunk_id_hex,
+    )
+    .map_err(|failure| failure.error)?;
+    Ok(scratch.out)
 }
 
 /// Process a chunk and write it straight to its final offset(s) in `file`.
@@ -125,7 +155,9 @@ pub(crate) fn process_chunk(
 /// decompressed output out of the scratch buffer, so a chunk is decrypted, decompressed and
 /// written with no allocation beyond its network body. A chunk that occurs several times in
 /// the same file is processed once and written to every offset in `offsets`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn process_chunk_at(
+    pool: &ScratchPool,
     raw: &[u8],
     depot_key: &[u8; 32],
     expected_len: u32,
@@ -134,24 +166,41 @@ pub(crate) fn process_chunk_at(
     file: &std::fs::File,
     offsets: &[u64],
 ) -> std::result::Result<(), ChunkFailure> {
-    CHUNK_SCRATCH.with(|scratch| {
-        let mut scratch = scratch.borrow_mut();
-        process_into(
-            &mut scratch,
-            raw,
-            depot_key,
-            expected_len,
-            expected_adler32,
-            chunk_id_hex,
-        )?;
-        for &offset in offsets {
-            crate::fileio::write_at(file, &scratch.out, offset).map_err(|e| ChunkFailure {
-                kind: ChunkFailureKind::Local,
-                error: Error::Io(e),
-            })?;
+    struct ReturnOnDrop<'a> {
+        pool: &'a ScratchPool,
+        scratch: Option<ChunkScratch>,
+    }
+
+    impl Drop for ReturnOnDrop<'_> {
+        fn drop(&mut self) {
+            if !std::thread::panicking()
+                && let Some(scratch) = self.scratch.take()
+            {
+                self.pool.checkin(scratch);
+            }
         }
-        Ok(())
-    })
+    }
+
+    let mut guard = ReturnOnDrop {
+        pool,
+        scratch: Some(pool.checkout()),
+    };
+    let scratch = guard.scratch.as_mut().expect("checked out scratch");
+    process_into(
+        scratch,
+        raw,
+        depot_key,
+        expected_len,
+        expected_adler32,
+        chunk_id_hex,
+    )?;
+    for &offset in offsets {
+        crate::fileio::write_at(file, &scratch.out, offset).map_err(|e| ChunkFailure {
+            kind: ChunkFailureKind::Local,
+            error: Error::Io(e),
+        })?;
+    }
+    Ok(())
 }
 
 /// The shared body of [`process_chunk`] and [`process_chunk_at`]: decrypt, decompress and
@@ -182,11 +231,16 @@ fn process_into(
     let mut iv: [u8; 16] = raw[..16].try_into().expect("16-byte slice");
     cipher.decrypt_block((&mut iv).into());
 
-    // The body is decrypted in place into the retained scratch buffer. `clear` + `extend`
-    // keeps the capacity without the redundant zero-fill a `resize` would pay for.
+    // The body is decrypted in place into the retained scratch buffer. `clear` + `reserve_exact`
+    // keeps capacity tight (~1 MiB instead of doubling to 2 MiB on minor size bumps) without the
+    // redundant zero-fill a `resize` would pay for.
+    let body = &raw[16..];
     let plain = &mut scratch.plain;
     plain.clear();
-    plain.extend_from_slice(&raw[16..]);
+    if plain.capacity() < body.len() {
+        plain.reserve_exact(body.len());
+    }
+    plain.extend_from_slice(body);
     let decrypted_len = cbc::Decryptor::<aes::Aes256>::new_from_slices(depot_key, &iv)
         .expect("key/iv sizes")
         .decrypt_padded::<Pkcs7>(plain)
@@ -277,7 +331,7 @@ fn decompress_vzstd(
     // a cleared buffer is reused as-is.
     out.clear();
     if out.capacity() < target {
-        out.reserve(target);
+        out.reserve_exact(target);
     }
     let written = dctx
         .decompress_to_buffer(frame, &mut *out)
@@ -353,7 +407,10 @@ fn decompress_vzip(
     out.clear();
     // Reserve the declared size up front (already verified against the manifest, still
     // capped) so the decoder does not grow the buffer by doubling.
-    out.reserve((size_decompressed as usize).min(16 * 1024 * 1024));
+    let cap = (size_decompressed as usize).min(16 * 1024 * 1024);
+    if out.capacity() < cap {
+        out.reserve_exact(cap);
+    }
     let mut input = lzma_payload;
     decoder
         .decompress(&mut input, out)
@@ -759,5 +816,96 @@ pub(crate) mod tests {
                 .expect_err("short decrypted payload must fail");
             assert!(matches!(err, Error::Chunk { .. }));
         }
+    }
+
+    #[test]
+    fn scratch_pool_reuses_buffers_across_success_and_error() {
+        let pool = ScratchPool::new();
+        assert_eq!(pool.len(), 0);
+
+        let key = [0x42; 32];
+        let content: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+        let adler = crate::util::adler32_seed0(&content);
+        let packed = pack_chunk(&content, &key, PackMode::Zstd);
+
+        let file = tempfile::tempfile().expect("temp file");
+        // Multiple sequential calls reuse a single pooled scratch instance.
+        for _ in 0..4 {
+            process_chunk_at(
+                &pool,
+                &packed,
+                &key,
+                content.len() as u32,
+                adler,
+                "reuse-ok",
+                &file,
+                &[0],
+            )
+            .expect("ok");
+            assert_eq!(pool.len(), 1);
+        }
+
+        // A failing call (wrong key) still returns its scratch buffer to the pool.
+        let err = process_chunk_at(
+            &pool,
+            &packed,
+            &[0x11; 32],
+            content.len() as u32,
+            adler,
+            "reuse-err",
+            &file,
+            &[0],
+        )
+        .expect_err("wrong key must fail");
+        assert_eq!(err.kind, ChunkFailureKind::Decrypt);
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn scratch_pool_bounds_allocations_under_concurrency() {
+        let pool = std::sync::Arc::new(ScratchPool::new());
+        let key = [0x42; 32];
+        let content: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+        let content_len = content.len();
+        let adler = crate::util::adler32_seed0(&content);
+        let packed = std::sync::Arc::new(pack_chunk(&content, &key, PackMode::Zstd));
+        let file = std::sync::Arc::new(tempfile::tempfile().expect("temp file"));
+
+        const WORKERS: usize = 4;
+        const CHUNKS_PER_WORKER: usize = 8;
+        let handles: Vec<_> = (0..WORKERS)
+            .map(|worker| {
+                let pool = std::sync::Arc::clone(&pool);
+                let packed = std::sync::Arc::clone(&packed);
+                let file = std::sync::Arc::clone(&file);
+                std::thread::spawn(move || {
+                    let offset = (worker * content_len) as u64;
+                    for _ in 0..CHUNKS_PER_WORKER {
+                        process_chunk_at(
+                            &pool,
+                            &packed,
+                            &key,
+                            content_len as u32,
+                            adler,
+                            "concurrent",
+                            &file,
+                            &[offset],
+                        )
+                        .expect("ok");
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("worker joined");
+        }
+
+        // Across 32 chunk decodes, the pool must never allocate more scratch buffers than
+        // concurrent workers.
+        assert!(
+            pool.len() >= 1 && pool.len() <= WORKERS,
+            "len={}",
+            pool.len()
+        );
     }
 }
