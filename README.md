@@ -11,9 +11,9 @@ A Rust library for downloading Steam depot content using **user-supplied depot k
 [SteamRE's DepotDownloader](https://github.com/SteamRE/DepotDownloader)), built on
 [steam-protobuf-rs](https://crates.io/crates/steam-protobuf-rs).
 
-DepotDownloader projects ship as CLI apps. That is fine for a terminal, but embedding them in a
-GUI means shelling out to a process (and, for the `.dll` builds, installing a .NET runtime on
-the target machine, cross-platform problems bla bla). This crate is the alternative: the same workflow as the mod, as a **native
+DepotDownloader projects ship as CLI apps. That works well in a terminal, but embedding them in
+a GUI or service means spawning subprocesses (and for `.dll` builds, bundling a .NET runtime and
+handling cross-platform process management). This crate provides the same workflow as a **native
 Rust library** you call directly - no runtime, no subprocess, no console window.
 
 ## Install
@@ -21,6 +21,15 @@ Rust library** you call directly - no runtime, no subprocess, no console window.
 ```sh
 cargo add steam-depot-downloader-mod
 ```
+
+Default features enable `rustls` and `system-proxy`. Alternative TLS backends are available via
+Cargo features:
+
+- `rustls` *(default)* - pure-Rust TLS via `reqwest/rustls`
+- `rustls-no-provider` - `rustls` without a bundled crypto provider (bring your own)
+- `native-tls` - OS native TLS (OpenSSL / SChannel / Security.framework)
+- `system-proxy` *(default)* - honor OS/environment proxy settings (also disableable per client
+  with `DepotDownloaderBuilder::no_proxy`)
 
 ## Quick start
 
@@ -45,6 +54,7 @@ let mut handle = downloader.download(request);
 
 while let Some(event) = handle.events().recv().await {
     match event {
+        // Best-effort progress updates: read cumulative counters rather than summing increments.
         ProgressEvent::ChunkCompleted { total_downloaded, total_uncompressed, .. } => {
             println!("{total_downloaded} bytes ({total_uncompressed} uncompressed)");
         }
@@ -53,7 +63,8 @@ while let Some(event) = handle.events().recv().await {
     }
 }
 
-handle.cancel(); // anytime; or just let it run to completion
+// Call `handle.cancel()` anytime from another task (via `handle.cancellation_token()`),
+// or let the download run to completion and join:
 let report = handle.join().await?;
 assert!(!report.has_failures());
 # Ok(())
@@ -71,15 +82,14 @@ It implements the mod's feature set and nothing more:
 
 ## Testing
 
-The test suite is fully offline: manifests, chunks and container formats (VZip/LZMA,
-VZstd/zstd, zip) are exercised with round-trip fixtures byte-compatible with SteamKit, and the
-entire download pipeline (including verify, update-reuse, failure isolation and cancellation)
-runs against a `wiremock` fake CDN. A real captured manifest (`tests/fixtures/`) guards the
-parser against real-world bytes.
+The offline test suite exercises manifests, chunks, container formats (VZstd/zstd, VZip/LZMA,
+zip), security boundaries, and the full download pipeline (verify, update-reuse, failure
+isolation, cancellation) against a `wiremock` fake CDN. Real captured manifests
+(`tests/fixtures/`, excluded from crates.io packages) guard the parser against real-world bytes.
 
-On top of that, `tests/live_download.rs` checks the crate against **Steam's real CDN** - the
-fresh download, the zero-byte re-verify, and the single-chunk repair - using the Spacewar
-fixture. It is `#[ignore]`d so CI stays hermetic.
+`tests/live_download.rs` additionally verifies the crate end-to-end against **Steam's live CDN**
+(fresh download, zero-byte re-verify, single-chunk repair) using the Spacewar fixture (`#[ignore]`d
+by default for local runs; executed in CI via `--ignored`).
 
 ## License
 

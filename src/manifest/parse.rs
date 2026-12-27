@@ -38,12 +38,17 @@ pub(crate) fn parse(data: &[u8]) -> Result<RawSections> {
         }
 
         let len = read_u32(data, &mut cursor)? as usize;
-        let section = data.get(cursor..cursor + len).ok_or_else(|| {
+        let end = cursor.checked_add(len).ok_or_else(|| {
+            Error::Manifest(format!(
+                "section with magic {magic:#010x} has overflowing length {len}"
+            ))
+        })?;
+        let section = data.get(cursor..end).ok_or_else(|| {
             Error::Manifest(format!(
                 "section with magic {magic:#010x} extends past end of file"
             ))
         })?;
-        cursor += len;
+        cursor = end;
 
         match magic {
             PAYLOAD_MAGIC => {
@@ -78,10 +83,13 @@ pub(crate) fn parse(data: &[u8]) -> Result<RawSections> {
 }
 
 fn read_u32(data: &[u8], cursor: &mut usize) -> Result<u32> {
-    let raw = data.get(*cursor..*cursor + 4).ok_or_else(|| {
+    let end = cursor.checked_add(4).ok_or_else(|| {
         Error::Manifest("unexpected end of manifest (missing EOF marker?)".to_owned())
     })?;
-    *cursor += 4;
+    let raw = data.get(*cursor..end).ok_or_else(|| {
+        Error::Manifest("unexpected end of manifest (missing EOF marker?)".to_owned())
+    })?;
+    *cursor = end;
     Ok(u32::from_le_bytes(raw.try_into().expect("4-byte slice")))
 }
 
@@ -152,7 +160,7 @@ pub(crate) mod tests {
                     3,
                     32,
                     vec![ChunkData {
-                        sha: Some(vec![2; 20]),
+                        sha: Some(crate::util::sha1(b"abc").to_vec()),
                         crc: Some(crate::util::adler32_seed0(b"abc")),
                         offset: Some(0),
                         cb_original: Some(3),
@@ -194,10 +202,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn detects_legacy_and_garbage() {
+    fn detects_legacy_overflow_and_garbage() {
         let mut legacy = LEGACY_V4_MAGIC.to_le_bytes().to_vec();
         legacy.extend_from_slice(&[0; 32]);
         assert!(parse(&legacy).is_err());
         assert!(parse(&[0xDE, 0xAD]).is_err());
+
+        // Section declaring u32::MAX bytes must return Err without overflowing on 32-bit targets.
+        let mut overflow = PAYLOAD_MAGIC.to_le_bytes().to_vec();
+        overflow.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse(&overflow).is_err());
     }
 }

@@ -14,25 +14,42 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::util;
 
+/// Maximum uncompressed size allowed for a single manifest chunk (32 MiB).
+///
+/// SteamPipe chunks are ~1 MiB uncompressed; capping at 32 MiB leaves wide headroom for any
+/// unusual manifest while blocking crafted multi-gigabyte OOM allocations.
+pub(crate) const MAX_CHUNK_UNCOMPRESSED: u32 = 32 * 1024 * 1024;
+
 /// File flag bits used in `ContentManifestPayload.FileMapping.flags` (SteamKit `EDepotFileFlag`).
 pub mod flags {
+    /// User-editable configuration file.
     pub const USER_CONFIG: u32 = 1;
+    /// Versioned user configuration file.
     pub const VERSIONED_USER_CONFIG: u32 = 2;
+    /// File content is encrypted.
     pub const ENCRYPTED: u32 = 4;
+    /// File should be marked read-only.
     pub const READ_ONLY: u32 = 8;
+    /// Hidden file attribute.
     pub const HIDDEN: u32 = 16;
+    /// File is executable (`+x` on Unix).
     pub const EXECUTABLE: u32 = 32;
+    /// Entry represents a directory, not a content file.
     pub const DIRECTORY: u32 = 64;
+    /// Custom executable (`+x` on Unix).
     pub const CUSTOM_EXECUTABLE: u32 = 128;
+    /// Install script executed by the Steam client.
     pub const INSTALL_SCRIPT: u32 = 256;
+    /// Entry represents a symbolic link (`ManifestFile::link_target` holds the target).
     pub const SYMLINK: u32 = 512;
 }
 
 /// One chunk of a file: where its (uncompressed) bytes live in the file plus the checksums
 /// used to verify them (`adler32` is Steam's seed-0 Adler-32 over the uncompressed bytes).
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestChunk {
-    /// Chunk id - SHA-1 of the stored (encrypted+compressed) chunk, also the CDN object name.
+    /// Chunk id - SHA-1 of the *uncompressed* chunk content, also used as the CDN object name.
     pub id: [u8; 20],
     /// Seed-0 Adler-32 of the *uncompressed* content.
     pub adler32: u32,
@@ -43,7 +60,8 @@ pub struct ManifestChunk {
 }
 
 /// One file entry of a manifest (`path` is always `/`-normalized, forward slashes).
-#[derive(Clone, Debug)]
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestFile {
     pub path: String,
     pub size: u64,
@@ -87,8 +105,9 @@ impl ManifestChunk {
 /// # Errors during parsing
 ///
 /// `depot_id` and `manifest_gid` are required to be present in the manifest metadata - this is
-/// what makes explicit `-depot`/`-manifest` arguments unnecessary
-#[derive(Clone, Debug)]
+/// what makes explicit `-depot`/`-manifest` arguments unnecessary.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DepotManifest {
     depot_id: u32,
     manifest_gid: u64,
@@ -101,12 +120,23 @@ pub struct DepotManifest {
 
 impl DepotManifest {
     /// Parse raw manifest bytes (the exact content of a `.manifest` file).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Manifest`] if the binary framing, protobuf sections, required metadata,
+    /// or chunk bounds/check invariants are invalid.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let raw = parse::parse(bytes)?;
         Self::from_sections(raw)
     }
 
-    /// Load a manifest from a file (CLI equivalent: `-manifestfile <file>`).
+    /// Load and parse a manifest from a file on disk using blocking I/O (CLI equivalent:
+    /// `-manifestfile <file>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IoWithPath`] if reading fails, or [`Error::Manifest`] if the file is
+    /// empty or invalid.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let bytes = std::fs::read(path).map_err(Error::io_path(path))?;
@@ -119,8 +149,9 @@ impl DepotManifest {
     /// Decrypt all file names in place using the depot's key, given as the 64-character hex
     /// string.
     ///
-    /// No-op if `filenames_encrypted` is false. Afterwards `filenames_encrypted()` returns
-    /// false and files are sorted case-insensitively (matching Steam).
+    /// No-op if `filenames_encrypted` is false. On failure, `self` is left completely unmodified.
+    /// Afterwards `filenames_encrypted()` returns false and files are sorted case-insensitively
+    /// (matching Steam).
     ///
     /// # Errors
     ///
@@ -145,9 +176,10 @@ impl DepotManifest {
         }
         names::decrypt_names(&mut self.files, depot_key)?;
         self.filenames_encrypted = false;
-        // Steam sorts after decryption with OrdinalIgnoreCase; lowercase-ordinal is the
-        // closest portable approximation.
-        self.files.sort_by_key(|file| file.path.to_lowercase());
+        // Steam sorts after decryption with OrdinalIgnoreCase; ASCII fast-path avoids O(N log N)
+        // String allocations on large manifests.
+        self.files
+            .sort_unstable_by(|a, b| util::case_insensitive_cmp(&a.path, &b.path));
         Ok(())
     }
 
@@ -200,12 +232,17 @@ impl DepotManifest {
         let manifest_gid = metadata
             .gid_manifest
             .ok_or_else(|| Error::Manifest("metadata is missing gid_manifest".to_owned()))?;
+        let filenames_encrypted = metadata.filenames_encrypted.unwrap_or(false);
 
         let mut files = Vec::with_capacity(raw.payload.mappings.len());
         for mapping in raw.payload.mappings {
             let filename = mapping
                 .filename
                 .ok_or_else(|| Error::Manifest("file entry is missing a filename".to_owned()))?;
+            let size = mapping.size.unwrap_or(0);
+            let file_flags = mapping.flags.unwrap_or(0);
+            let is_dir = file_flags & flags::DIRECTORY != 0;
+            let is_symlink = file_flags & flags::SYMLINK != 0;
 
             let mut chunks = Vec::with_capacity(mapping.chunks.len());
             for chunk in mapping.chunks {
@@ -218,19 +255,55 @@ impl DepotManifest {
                         sha.len()
                     ))
                 })?;
+                let adler32 = chunk.crc.ok_or_else(|| {
+                    Error::Manifest(format!("chunk of '{filename}' is missing crc checksum"))
+                })?;
+                let offset = chunk.offset.unwrap_or(0);
+                let len_uncompressed = chunk.cb_original.unwrap_or(0);
+                if len_uncompressed > MAX_CHUNK_UNCOMPRESSED {
+                    return Err(Error::Manifest(format!(
+                        "chunk of '{filename}' declares uncompressed size {len_uncompressed} exceeding limit {MAX_CHUNK_UNCOMPRESSED}"
+                    )));
+                }
+                let end = offset
+                    .checked_add(u64::from(len_uncompressed))
+                    .ok_or_else(|| {
+                        Error::Manifest(format!("chunk offset+size overflow in '{filename}'"))
+                    })?;
+                if !is_dir && !is_symlink && end > size {
+                    return Err(Error::Manifest(format!(
+                        "chunk in '{filename}' extends past declared file size ({end} > {size})"
+                    )));
+                }
                 chunks.push(ManifestChunk {
                     id,
-                    adler32: chunk.crc.unwrap_or(0),
-                    offset: chunk.offset.unwrap_or(0),
-                    len_uncompressed: chunk.cb_original.unwrap_or(0),
+                    adler32,
+                    offset,
+                    len_uncompressed,
                     len_compressed: chunk.cb_compressed.unwrap_or(0),
                 });
             }
-            // Steam stores a file's chunks in an arbitrary order (in practice usually by chunk
-            // id), not by offset - e.g. 314 of the 346 multi-chunk files of the Aion 2 fixture
-            // are out of order. Everything downstream (verification reads, reuse-copy
-            // coalescing, write order) wants ascending offsets for sequential disk I/O.
-            chunks.sort_unstable_by_key(|chunk| chunk.offset);
+
+            if !is_dir && !is_symlink {
+                if size > 0 && chunks.is_empty() {
+                    return Err(Error::Manifest(format!(
+                        "file '{filename}' declares non-zero size {size} with no chunks"
+                    )));
+                }
+                // Steam stores a file's chunks in an arbitrary order (usually by chunk id),
+                // not by offset - e.g. 314 of the 346 multi-chunk files of the Aion 2 fixture
+                // are out of order. Sort ascending for sequential I/O and check non-overlap.
+                chunks.sort_unstable_by_key(|chunk| chunk.offset);
+                for pair in chunks.windows(2) {
+                    let prev_end = pair[0].offset + u64::from(pair[0].len_uncompressed);
+                    if prev_end > pair[1].offset {
+                        return Err(Error::Manifest(format!(
+                            "file '{filename}' has overlapping chunks ({prev_end} > {})",
+                            pair[1].offset
+                        )));
+                    }
+                }
+            }
 
             let sha_content = match mapping.sha_content {
                 Some(bytes) => Some(bytes.as_slice().try_into().map_err(|_| {
@@ -242,14 +315,32 @@ impl DepotManifest {
                 None => None,
             };
 
+            // Encrypted names are base64 and normalized during decryption; plaintext names
+            // only allocate when `\` is actually present.
+            let path = if !filenames_encrypted && filename.contains('\\') {
+                filename.replace('\\', "/")
+            } else {
+                filename
+            };
+
+            let link_target =
+                mapping
+                    .linktarget
+                    .filter(|target| !target.is_empty())
+                    .map(|target| {
+                        if !filenames_encrypted && target.contains('\\') {
+                            target.replace('\\', "/")
+                        } else {
+                            target
+                        }
+                    });
+
             files.push(ManifestFile {
-                // Plaintext names keep their original separators here; encrypted names are
-                // normalized during decryption. Both are normalized below or in names.rs.
-                path: filename.replace('\\', "/"),
-                size: mapping.size.unwrap_or(0),
-                flags: mapping.flags.unwrap_or(0),
+                path,
+                size,
+                flags: file_flags,
                 sha_content,
-                link_target: mapping.linktarget.filter(|target| !target.is_empty()),
+                link_target,
                 chunks,
             });
         }
@@ -258,7 +349,7 @@ impl DepotManifest {
             depot_id,
             manifest_gid,
             creation_unix: metadata.creation_time.unwrap_or(0),
-            filenames_encrypted: metadata.filenames_encrypted.unwrap_or(false),
+            filenames_encrypted,
             total_size_uncompressed: metadata.cb_disk_original.unwrap_or(0),
             total_size_compressed: metadata.cb_disk_compressed.unwrap_or(0),
             files,
@@ -297,6 +388,116 @@ mod tests {
         assert!(manifest.files().iter().all(|f| !f.path.contains('\\')));
     }
 
+    #[test]
+    fn rejects_invalid_chunk_shapes_and_missing_crc() {
+        use prost::Message;
+        use steam_protobuf_rs::content_manifest_payload::{FileMapping, file_mapping::ChunkData};
+        use steam_protobuf_rs::{ContentManifestMetadata, ContentManifestPayload};
+
+        let encode = |mappings: Vec<FileMapping>| -> Vec<u8> {
+            let payload = ContentManifestPayload { mappings };
+            let metadata = ContentManifestMetadata {
+                depot_id: Some(1),
+                gid_manifest: Some(1),
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let pb = payload.encode_to_vec();
+            out.extend_from_slice(&parse::PAYLOAD_MAGIC.to_le_bytes());
+            out.extend_from_slice(&(pb.len() as u32).to_le_bytes());
+            out.extend_from_slice(&pb);
+            let mb = metadata.encode_to_vec();
+            out.extend_from_slice(&parse::METADATA_MAGIC.to_le_bytes());
+            out.extend_from_slice(&(mb.len() as u32).to_le_bytes());
+            out.extend_from_slice(&mb);
+            out.extend_from_slice(&parse::EOF_MAGIC.to_le_bytes());
+            out
+        };
+
+        // Non-zero size with empty chunks.
+        let non_zero_empty = encode(vec![FileMapping {
+            filename: Some("bad.bin".to_owned()),
+            size: Some(1024),
+            flags: Some(0),
+            chunks: vec![],
+            ..Default::default()
+        }]);
+        assert!(DepotManifest::from_bytes(&non_zero_empty).is_err());
+
+        // Missing chunk crc.
+        let missing_crc = encode(vec![FileMapping {
+            filename: Some("nocrc.bin".to_owned()),
+            size: Some(4),
+            flags: Some(0),
+            chunks: vec![ChunkData {
+                sha: Some(vec![1; 20]),
+                crc: None,
+                offset: Some(0),
+                cb_original: Some(4),
+                cb_compressed: Some(4),
+            }],
+            ..Default::default()
+        }]);
+        assert!(DepotManifest::from_bytes(&missing_crc).is_err());
+
+        // Overlapping chunks.
+        let overlapping = encode(vec![FileMapping {
+            filename: Some("overlap.bin".to_owned()),
+            size: Some(20),
+            flags: Some(0),
+            chunks: vec![
+                ChunkData {
+                    sha: Some(vec![1; 20]),
+                    crc: Some(1),
+                    offset: Some(0),
+                    cb_original: Some(12),
+                    cb_compressed: Some(12),
+                },
+                ChunkData {
+                    sha: Some(vec![2; 20]),
+                    crc: Some(2),
+                    offset: Some(8),
+                    cb_original: Some(10),
+                    cb_compressed: Some(10),
+                },
+            ],
+            ..Default::default()
+        }]);
+        assert!(DepotManifest::from_bytes(&overlapping).is_err());
+
+        // Chunk extending past file size.
+        let oob = encode(vec![FileMapping {
+            filename: Some("oob.bin".to_owned()),
+            size: Some(10),
+            flags: Some(0),
+            chunks: vec![ChunkData {
+                sha: Some(vec![1; 20]),
+                crc: Some(1),
+                offset: Some(8),
+                cb_original: Some(4),
+                cb_compressed: Some(4),
+            }],
+            ..Default::default()
+        }]);
+        assert!(DepotManifest::from_bytes(&oob).is_err());
+
+        // Chunk exceeding MAX_CHUNK_UNCOMPRESSED.
+        let huge = encode(vec![FileMapping {
+            filename: Some("huge.bin".to_owned()),
+            size: Some(u64::from(u32::MAX)),
+            flags: Some(0),
+            chunks: vec![ChunkData {
+                sha: Some(vec![1; 20]),
+                crc: Some(1),
+                offset: Some(0),
+                cb_original: Some(MAX_CHUNK_UNCOMPRESSED + 1),
+                cb_compressed: Some(16),
+            }],
+            ..Default::default()
+        }]);
+        assert!(DepotManifest::from_bytes(&huge).is_err());
+    }
+
     fn read_fixture(name: &str) -> Option<Vec<u8>> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
@@ -310,7 +511,6 @@ mod tests {
 
     #[test]
     fn parses_real_plaintext_fixture() {
-        // Spacewar depot 481 manifest captured from Steam (plaintext names).
         let Some(bytes) = read_fixture("space war, decrypted filenames.manifest") else {
             return;
         };
@@ -328,10 +528,6 @@ mod tests {
 
     #[test]
     fn parses_real_encrypted_fixture_and_decrypts() {
-        // Aion 2 (free game) manifest captured via the Steam console - filenames encrypted,
-        // depot key captured alongside. This guards decryption against real-world data:
-        // Steam wraps long base64 names across lines, which .NET tolerates and strict
-        // base64 decoders do not.
         let Some(bytes) = read_fixture("aion 2, encrypted filenames.manifest") else {
             return;
         };
@@ -344,16 +540,12 @@ mod tests {
         assert_eq!(manifest.manifest_gid(), 9_124_639_090_373_514_581);
         assert!(manifest.filenames_encrypted());
         assert_eq!(manifest.files().len(), 1375);
-        // Steam stores most of this manifest's chunk lists out of offset order; parsing must
-        // hand them out sorted.
         assert!(
             manifest
                 .files()
                 .iter()
                 .all(|f| f.chunks.windows(2).all(|w| w[0].offset < w[1].offset))
         );
-        // Encrypted names are base64 - only the base64 alphabet plus the line-wrapping
-        // whitespace Steam embeds (`/` IS part of the base64 alphabet).
         assert!(
             manifest
                 .files()
@@ -369,7 +561,6 @@ mod tests {
             .expect("decrypts real-world names");
         assert!(!manifest.filenames_encrypted());
         assert!(manifest.files().iter().all(|f| !f.path.is_empty()));
-        // Real paths are readable now (nested game files).
         assert!(
             manifest
                 .files()

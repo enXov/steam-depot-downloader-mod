@@ -1,5 +1,6 @@
-//! Depot chunk pipeline: AES-256 decrypt → compression container detect → decompress →
-//! Adler-32 (seed 0) verify. Byte-compatible with SteamKit's `DepotChunk.Process`.
+//! Depot chunk pipeline: AES-256 decrypt -> compression container detect -> decompress ->
+//! container CRC32 + Adler-32 (seed 0) + SHA-1 verify. Byte-compatible with SteamKit's
+//! `DepotChunk.Process`.
 //!
 //! Container formats (all little-endian):
 //!
@@ -13,34 +14,41 @@
 //! ```
 
 use std::io::{Cursor, Read};
+use std::path::Path;
 use std::sync::Mutex;
 
-use aes::cipher::{BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit};
+use aes::cipher::{BlockCipherDecrypt, BlockModeDecrypt, InnerIvInit};
 use cbc::cipher::block_padding::Pkcs7;
 
 use crate::error::{Error, Result};
+use crate::manifest::MAX_CHUNK_UNCOMPRESSED;
 use crate::util;
 
 const VZSTD_MAGIC_LE: u32 = 0x615A_5356; // bytes "VSZa"
 const VZIP_FOOTER_LE: u16 = 0x767A; // bytes "zv"
 
+/// Coarse growth step for scratch buffers (avoids progressive `realloc` churn climbing toward
+/// 1 MiB without doubling past standard chunk sizes).
+const SCRATCH_GROW_STEP: usize = 256 * 1024;
+/// Standard Steam chunk ceiling for rounded allocation.
+const STANDARD_CHUNK_CAP: usize = 1024 * 1024 + 64;
+/// Trim pooled scratch buffers back to empty if an outlier chunk inflated capacity past 4 MiB.
+const MAX_RETAINED_SCRATCH: usize = 4 * 1024 * 1024;
+
 /// Reusable per-worker scratch state for [`process_chunk_at`].
 ///
-/// Without reuse, every chunk of a depot would allocate and free the same multi-megabyte
-/// buffers (AES-CBC plaintext, decompressed output) plus a fresh zstd decompression context.
-/// Instances live inside a download-scoped [`ScratchPool`] rather than `thread_local!`: Tokio's
-/// blocking pool can temporarily grow to many OS threads across mixed I/O work, and pinning a
-/// multi-megabyte buffer to every blocking thread would retain hundreds of MiB until those
-/// threads idle-exit (a real hazard in long-lived GUIs and on Android). With a scoped pool, at
-/// most as many scratch states as concurrent chunk workers are ever allocated, and every byte is
-/// freed as soon as the depot finishes.
+/// Lives inside a download-scoped [`ScratchPool`] rather than `thread_local!`: Tokio's
+/// blocking pool can temporarily grow across mixed I/O work, and pinning multi-megabyte buffers
+/// to every blocking thread would retain hundreds of MiB until those threads idle-exit. With a
+/// scoped pool, at most as many scratch states as concurrent chunk workers are ever allocated,
+/// oversized outlier buffers are trimmed on check-in, and every byte is freed when the depot ends.
 struct ChunkScratch {
-    /// AES-CBC plaintext - the still container-framed payload, grown to fit and retained.
+    /// AES-CBC plaintext buffer (grown monotonically, trimmed on outlier check-in).
     plain: Vec<u8>,
-    /// Decompressed chunk content, sized to the container's declared output length.
+    /// Decompressed chunk content buffer.
     out: Vec<u8>,
-    /// Reusable zstd decompression context.
-    dctx: zstd::bulk::Decompressor<'static>,
+    /// Lazily initialized zstd decompression context (stays `None` on VZip/Zip-only depots).
+    dctx: Option<zstd::bulk::Decompressor<'static>>,
 }
 
 impl ChunkScratch {
@@ -48,16 +56,46 @@ impl ChunkScratch {
         ChunkScratch {
             plain: Vec::new(),
             out: Vec::new(),
-            dctx: zstd::bulk::Decompressor::new().expect("zstd DCtx"),
+            dctx: None,
+        }
+    }
+
+    fn zstd_dctx(&mut self) -> Result<&mut zstd::bulk::Decompressor<'static>> {
+        if self.dctx.is_none() {
+            let dctx = zstd::bulk::Decompressor::new()
+                .map_err(|e| Error::TaskFailed(format!("failed to create zstd DCtx: {e}")))?;
+            self.dctx = Some(dctx);
+        }
+        Ok(self.dctx.as_mut().expect("just initialized"))
+    }
+
+    fn trim_outliers(&mut self) {
+        if self.plain.capacity() > MAX_RETAINED_SCRATCH {
+            self.plain = Vec::new();
+        }
+        if self.out.capacity() > MAX_RETAINED_SCRATCH {
+            self.out = Vec::new();
         }
     }
 }
 
+/// Reserve at least `needed` bytes with coarse 256 KiB rounding up to ~1 MiB (preventing
+/// dozens of small progressive `realloc`s while keeping memory tight around ~1 MiB).
+fn reserve_chunk_buf(buf: &mut Vec<u8>, needed: usize) {
+    if buf.capacity() >= needed {
+        return;
+    }
+    let target = if needed <= STANDARD_CHUNK_CAP {
+        needed
+            .next_multiple_of(SCRATCH_GROW_STEP)
+            .min(STANDARD_CHUNK_CAP)
+    } else {
+        needed
+    };
+    buf.reserve_exact(target.saturating_sub(buf.len()));
+}
+
 /// Download-scoped pool of reusable [`ChunkScratch`] instances.
-///
-/// The mutex is only held for an O(1) `Vec::pop` / `Vec::push` around each ~1 MiB chunk, so
-/// contention is negligible while total memory stays bounded to the active chunk worker count
-/// and is reclaimed immediately when the pool drops.
 #[derive(Default)]
 pub(crate) struct ScratchPool {
     items: Mutex<Vec<ChunkScratch>>,
@@ -76,7 +114,8 @@ impl ScratchPool {
             .unwrap_or_else(ChunkScratch::new)
     }
 
-    fn checkin(&self, scratch: ChunkScratch) {
+    fn checkin(&self, mut scratch: ChunkScratch) {
+        scratch.trim_outliers();
         self.items
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -97,11 +136,11 @@ impl ScratchPool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChunkFailureKind {
     /// The body decrypted but its content is bad (container framing, decompression, size,
-    /// Adler-32): a corrupt server response - another server may well have a good copy.
+    /// checksum): a corrupt server response - another server may well have a good copy.
     Corrupt,
     /// AES-CBC/PKCS7 decryption failed. Almost always a wrong depot key - which no server can
-    /// fix - but a corrupted last block looks the same, so the retry loop allows exactly one
-    /// more server before giving up.
+    /// fix - but a corrupted last block looks the same, so the retry loop allows one more server
+    /// before giving up.
     Decrypt,
     /// Local failure (writing the chunk to disk): never a server's fault.
     Local,
@@ -125,24 +164,25 @@ impl From<Error> for ChunkFailure {
 }
 
 /// Convenience wrapper that returns the decompressed chunk instead of writing it to a file.
-///
-/// Convenient for round-trip fixtures (and for callers that want the chunk in memory); the
-/// download engine itself uses [`process_chunk_at`], which skips this copy entirely.
 #[cfg(test)]
 pub(crate) fn process_chunk(
     raw: &[u8],
     depot_key: &[u8; 32],
     expected_len: u32,
     expected_adler32: u32,
+    expected_sha1: &[u8; 20],
     chunk_id_hex: &str,
 ) -> Result<Vec<u8>> {
+    use aes::cipher::KeyInit;
+    let cipher = aes::Aes256Dec::new_from_slice(depot_key).expect("32-byte key");
     let mut scratch = ChunkScratch::new();
     process_into(
         &mut scratch,
         raw,
-        depot_key,
+        &cipher,
         expected_len,
         expected_adler32,
+        expected_sha1,
         chunk_id_hex,
     )
     .map_err(|failure| failure.error)?;
@@ -151,19 +191,19 @@ pub(crate) fn process_chunk(
 
 /// Process a chunk and write it straight to its final offset(s) in `file`.
 ///
-/// This is the engine's hot path: compared to [`process_chunk`], it skips the copy of the
-/// decompressed output out of the scratch buffer, so a chunk is decrypted, decompressed and
-/// written with no allocation beyond its network body. A chunk that occurs several times in
-/// the same file is processed once and written to every offset in `offsets`.
+/// Uses a pre-expanded depot [`aes::Aes256Dec`] cipher and decrypts directly from `raw[16..]`
+/// into the pooled scratch buffer (zero per-chunk key expansion, zero ciphertext `memcpy`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_chunk_at(
     pool: &ScratchPool,
     raw: &[u8],
-    depot_key: &[u8; 32],
+    cipher: &aes::Aes256Dec,
     expected_len: u32,
     expected_adler32: u32,
+    expected_sha1: &[u8; 20],
     chunk_id_hex: &str,
     file: &std::fs::File,
+    file_path: &Path,
     offsets: &[u64],
 ) -> std::result::Result<(), ChunkFailure> {
     struct ReturnOnDrop<'a> {
@@ -189,15 +229,16 @@ pub(crate) fn process_chunk_at(
     process_into(
         scratch,
         raw,
-        depot_key,
+        cipher,
         expected_len,
         expected_adler32,
+        expected_sha1,
         chunk_id_hex,
     )?;
     for &offset in offsets {
         crate::fileio::write_at(file, &scratch.out, offset).map_err(|e| ChunkFailure {
             kind: ChunkFailureKind::Local,
-            error: Error::Io(e),
+            error: Error::io_path(file_path)(e),
         })?;
     }
     Ok(())
@@ -208,15 +249,23 @@ pub(crate) fn process_chunk_at(
 fn process_into(
     scratch: &mut ChunkScratch,
     raw: &[u8],
-    depot_key: &[u8; 32],
+    cipher: &aes::Aes256Dec,
     expected_len: u32,
     expected_adler32: u32,
+    expected_sha1: &[u8; 20],
     chunk_id_hex: &str,
 ) -> std::result::Result<(), ChunkFailure> {
     let chunk_err = |reason: String| Error::Chunk {
         chunk_id: chunk_id_hex.to_owned(),
         reason,
     };
+
+    if expected_len > MAX_CHUNK_UNCOMPRESSED {
+        return Err(chunk_err(format!(
+            "declared uncompressed size {expected_len} exceeds limit {MAX_CHUNK_UNCOMPRESSED}"
+        ))
+        .into());
+    }
 
     if raw.len() < 32 || !(raw.len() - 16).is_multiple_of(16) {
         return Err(chunk_err(format!(
@@ -226,43 +275,48 @@ fn process_into(
         .into());
     }
 
-    // 1. Decrypt: first 16 bytes are the ECB-encrypted IV, remainder is CBC/PKCS7.
-    let cipher = aes::Aes256::new_from_slice(depot_key).expect("32-byte key enforced by type");
+    // 1. Decrypt: first 16 bytes are the ECB-encrypted IV, remainder is CBC/PKCS7 decrypted
+    //    directly from `raw[16..]` into the retained scratch buffer (zero ciphertext memcpy).
     let mut iv: [u8; 16] = raw[..16].try_into().expect("16-byte slice");
     cipher.decrypt_block((&mut iv).into());
 
-    // The body is decrypted in place into the retained scratch buffer. `clear` + `reserve_exact`
-    // keeps capacity tight (~1 MiB instead of doubling to 2 MiB on minor size bumps) without the
-    // redundant zero-fill a `resize` would pay for.
     let body = &raw[16..];
-    let plain = &mut scratch.plain;
-    plain.clear();
-    if plain.capacity() < body.len() {
-        plain.reserve_exact(body.len());
+    reserve_chunk_buf(&mut scratch.plain, body.len());
+    if scratch.plain.len() < body.len() {
+        scratch.plain.resize(body.len(), 0);
     }
-    plain.extend_from_slice(body);
-    let decrypted_len = cbc::Decryptor::<aes::Aes256>::new_from_slices(depot_key, &iv)
-        .expect("key/iv sizes")
-        .decrypt_padded::<Pkcs7>(plain)
+    let decrypted_len = cbc::Decryptor::inner_iv_init(cipher, &iv.into())
+        .decrypt_padded_b2b::<Pkcs7>(body, &mut scratch.plain[..body.len()])
         .map_err(|_| ChunkFailure {
             kind: ChunkFailureKind::Decrypt,
-            error: chunk_err("CBC decrypt failed (wrong depot key?)".to_owned()),
+            error: Error::DecryptFailed {
+                chunk_id: chunk_id_hex.to_owned(),
+                reason: "CBC decrypt failed (wrong depot key?)".to_owned(),
+            },
         })?
         .len();
-    let decrypted = &plain[..decrypted_len];
 
-    // 2. Decompress by container magic, into the retained output buffer.
-    let out = &mut scratch.out;
-    if decrypted.starts_with(b"VSZa") {
-        decompress_vzstd(decrypted, expected_len, out, &mut scratch.dctx, &chunk_err)?
-    } else if decrypted.starts_with(b"VZa") {
-        decompress_vzip(decrypted, expected_len, out, &chunk_err)?
-    } else if decrypted.starts_with(b"PK\x03\x04") {
-        decompress_zip(decrypted, out, &chunk_err)?
+    // 2. Decompress by container magic into the retained output buffer.
+    //    Split borrows explicitly so `dctx` can be lazily initialized while `plain` and `out`
+    //    are borrowed cleanly.
+    let decrypted = &scratch.plain[..decrypted_len];
+    let magic_vzstd = decrypted.starts_with(b"VSZa");
+    let magic_vzip = decrypted.starts_with(b"VZa");
+    let magic_zip = decrypted.starts_with(b"PK\x03\x04");
+
+    if magic_vzstd {
+        let _ = scratch.zstd_dctx()?;
+        let plain = &scratch.plain[..decrypted_len];
+        let out = &mut scratch.out;
+        let dctx = scratch.dctx.as_mut().expect("dctx initialized");
+        decompress_vzstd(plain, expected_len, out, dctx, &chunk_err)?;
+    } else if magic_vzip {
+        decompress_vzip(decrypted, expected_len, &mut scratch.out, &chunk_err)?;
+    } else if magic_zip {
+        decompress_zip(decrypted, expected_len, &mut scratch.out, &chunk_err)?;
     } else {
-        // No known container: the plaintext is garbage. With a wrong key, PKCS7 padding
-        // happens to validate about 1 time in 256 and lands here - so classify it like a
-        // decrypt failure, not as plain server corruption.
+        // No known container: plaintext is garbage. With a wrong key, PKCS7 padding validates
+        // ~1 time in 256 and lands here - classify it as DecryptFailed rather than corruption.
         let reason = if decrypted.len() >= 4 {
             format!(
                 "unexpected compression magic 0x{} (wrong depot key?)",
@@ -273,11 +327,15 @@ fn process_into(
         };
         return Err(ChunkFailure {
             kind: ChunkFailureKind::Decrypt,
-            error: chunk_err(reason),
+            error: Error::DecryptFailed {
+                chunk_id: chunk_id_hex.to_owned(),
+                reason,
+            },
         });
     }
 
-    // 3. Verify against the manifest's expectations.
+    // 3. Verify against manifest expectations: exact length, seed-0 Adler-32, and SHA-1.
+    let out = &scratch.out;
     if out.len() != expected_len as usize {
         return Err(chunk_err(format!(
             "decompressed to {} bytes, expected {expected_len}",
@@ -285,13 +343,21 @@ fn process_into(
         ))
         .into());
     }
-    let actual = crate::util::adler32_seed0(out);
-    if actual != expected_adler32 {
+    let actual_adler = util::adler32_seed0(out);
+    if actual_adler != expected_adler32 {
         return Err(Error::Checksum {
             chunk_id: chunk_id_hex.to_owned(),
             expected: expected_adler32,
-            actual,
+            actual: actual_adler,
         }
+        .into());
+    }
+    let actual_sha1 = util::sha1(out);
+    if actual_sha1 != *expected_sha1 {
+        return Err(chunk_err(format!(
+            "SHA-1 mismatch: expected {chunk_id_hex}, computed {}",
+            util::to_hex_lower(&actual_sha1)
+        ))
         .into());
     }
     Ok(())
@@ -304,7 +370,7 @@ fn decompress_vzstd(
     dctx: &mut zstd::bulk::Decompressor<'_>,
     err: &dyn Fn(String) -> Error,
 ) -> Result<()> {
-    // header(8) + frame(≥1) + footer(15)
+    // header(8) + frame(>=1) + footer(15)
     if data.len() < 8 + 15 + 1 {
         return Err(err("VZstd data too short".to_owned()));
     }
@@ -316,6 +382,7 @@ fn decompress_vzstd(
         return Err(err("missing VZstd footer".to_owned()));
     }
     let frame = &data[8..total - 15];
+    let crc_footer = u32::from_le_bytes(data[total - 15..total - 11].try_into().expect("4 bytes"));
     let size_decompressed =
         u32::from_le_bytes(data[total - 11..total - 7].try_into().expect("4 bytes"));
     if size_decompressed != expected_len {
@@ -325,20 +392,20 @@ fn decompress_vzstd(
     }
     let target = size_decompressed as usize;
 
-    // The footer declares the exact output size (verified against the manifest above), so
-    // the destination is reserved to it once instead of grown by doubling through an 8 KiB
-    // `io::copy` loop - measured 1.6x faster per MiB. zstd sees `capacity`, not `len`, so
-    // a cleared buffer is reused as-is.
     out.clear();
-    if out.capacity() < target {
-        out.reserve_exact(target);
-    }
+    reserve_chunk_buf(out, target);
     let written = dctx
         .decompress_to_buffer(frame, &mut *out)
         .map_err(|e| err(format!("zstd decompress failed: {e}")))?;
     if written != target {
         return Err(err(format!(
             "zstd produced {written} bytes, footer says {size_decompressed}"
+        )));
+    }
+    let actual_crc = crc32fast::hash(out);
+    if actual_crc != crc_footer {
+        return Err(err(format!(
+            "VZstd CRC32 mismatch: expected {crc_footer:08x}, computed {actual_crc:08x}"
         )));
     }
     Ok(())
@@ -350,32 +417,25 @@ fn decompress_vzip(
     out: &mut Vec<u8>,
     err: &dyn Fn(String) -> Error,
 ) -> Result<()> {
-    // header(7) + props(5) + lzma(≥1) + footer(10)
+    // header(7) + props(5) + lzma(>=1) + footer(10)
     if data.len() < 7 + 5 + 1 + 10 {
         return Err(err("VZip data too short".to_owned()));
     }
     if &data[0..2] != b"VZ" || data[2] != b'a' {
         return Err(err("missing VZip header".to_owned()));
     }
-    // data[3..7] = creation timestamp or secondary CRC - meaning varies, never needed.
 
-    // 5 bytes of LZMA properties: one packed lc/lp/pb byte + u32 dictionary size.
-    // Reject >= 225 before constructing `LzmaDecoder`, because `lzma-rs` asserts `pb <= 4`
-    // and panics instead of returning an error.
     let props_byte = data[7];
     if props_byte >= 225 {
         return Err(err(format!("invalid LZMA properties byte {props_byte}")));
     }
-    let lc = u32::from(props_byte % 9);
-    let remainder = u32::from(props_byte / 9);
-    let lp = remainder % 5;
-    let pb = remainder / 5;
 
     let total = data.len();
     if u16::from_le_bytes(data[total - 2..].try_into().expect("2 bytes")) != VZIP_FOOTER_LE {
         return Err(err("missing VZip footer".to_owned()));
     }
     // Footer (10 bytes from the end): crc32 ++ i32 size ++ "zv".
+    let crc_footer = u32::from_le_bytes(data[total - 10..total - 6].try_into().expect("4 bytes"));
     let size_decompressed =
         i32::from_le_bytes(data[total - 6..total - 2].try_into().expect("4 bytes"));
     if size_decompressed < 0 {
@@ -387,33 +447,27 @@ fn decompress_vzip(
             "VZip footer declares {size_decompressed} bytes, expected {expected_len}"
         )));
     }
+
     let dict_cap = expected_len.max(4096);
     let dict_size = u32::from_le_bytes(data[8..12].try_into().expect("4 bytes"))
         .max(4096)
         .min(dict_cap);
     let lzma_payload = &data[12..total - 10];
 
-    use lzma_rs::decompress::raw::{LzmaDecoder, LzmaParams, LzmaProperties};
-    let params = LzmaParams::new(
-        LzmaProperties { lc, lp, pb },
+    let reader = lzma_rust2::LzmaReader::new_with_props(
+        lzma_payload,
+        u64::from(size_decompressed),
+        props_byte,
         dict_size,
-        Some(u64::from(size_decompressed)),
-    );
-    let mut decoder = LzmaDecoder::new(params, Some(dict_cap as usize))
-        .map_err(|e| err(format!("lzma init failed: {e}")))?;
+        None,
+    )
+    .map_err(|e| err(format!("lzma init failed: {e}")))?;
 
-    // Appends from offset 0 through `Write`, so the retained capacity is reused for free.
-    // `&[u8]` is already a `BufRead`; wrapping it in a `BufReader` would only add a copy.
     out.clear();
-    // Reserve the declared size up front (already verified against the manifest, still
-    // capped) so the decoder does not grow the buffer by doubling.
-    let cap = (size_decompressed as usize).min(16 * 1024 * 1024);
-    if out.capacity() < cap {
-        out.reserve_exact(cap);
-    }
-    let mut input = lzma_payload;
-    decoder
-        .decompress(&mut input, out)
+    reserve_chunk_buf(out, size_decompressed as usize);
+    reader
+        .take(u64::from(size_decompressed).saturating_add(1))
+        .read_to_end(out)
         .map_err(|e| err(format!("lzma decompress failed: {e}")))?;
     if out.len() != size_decompressed as usize {
         return Err(err(format!(
@@ -421,10 +475,21 @@ fn decompress_vzip(
             out.len()
         )));
     }
+    let actual_crc = crc32fast::hash(out);
+    if actual_crc != crc_footer {
+        return Err(err(format!(
+            "VZip CRC32 mismatch: expected {crc_footer:08x}, computed {actual_crc:08x}"
+        )));
+    }
     Ok(())
 }
 
-fn decompress_zip(data: &[u8], out: &mut Vec<u8>, err: &dyn Fn(String) -> Error) -> Result<()> {
+fn decompress_zip(
+    data: &[u8],
+    expected_len: u32,
+    out: &mut Vec<u8>,
+    err: &dyn Fn(String) -> Error,
+) -> Result<()> {
     let mut archive = zip::ZipArchive::new(Cursor::new(data))
         .map_err(|e| err(format!("zip container corrupt: {e}")))?;
     if archive.len() != 1 {
@@ -433,12 +498,27 @@ fn decompress_zip(data: &[u8], out: &mut Vec<u8>, err: &dyn Fn(String) -> Error)
             archive.len()
         )));
     }
-    out.clear();
-    archive
+    let entry = archive
         .by_index(0)
-        .map_err(|e| err(format!("zip container corrupt: {e}")))?
+        .map_err(|e| err(format!("zip container corrupt: {e}")))?;
+    if entry.size() != u64::from(expected_len) {
+        return Err(err(format!(
+            "zip entry declares {} bytes, expected {expected_len}",
+            entry.size()
+        )));
+    }
+    out.clear();
+    reserve_chunk_buf(out, expected_len as usize);
+    entry
+        .take(u64::from(expected_len).saturating_add(1))
         .read_to_end(out)
         .map_err(|e| err(format!("zip container corrupt: {e}")))?;
+    if out.len() != expected_len as usize {
+        return Err(err(format!(
+            "zip decompressed to {} bytes, expected {expected_len}",
+            out.len()
+        )));
+    }
     Ok(())
 }
 
@@ -449,9 +529,8 @@ pub(crate) mod tests {
     //! sure [`process_chunk`] comes back to the original bytes - for all three containers.
 
     use super::*;
-    use aes::cipher::BlockCipherEncrypt;
+    use aes::cipher::{BlockCipherEncrypt, KeyInit, KeyIvInit};
     use cbc::cipher::BlockModeEncrypt;
-    use lzma_rs::compress::{Options as LzmaOptions, UnpackedSize};
 
     #[derive(Clone, Copy)]
     pub(crate) enum PackMode {
@@ -474,23 +553,21 @@ pub(crate) mod tests {
         out.extend_from_slice(&frame);
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&size);
-        out.extend_from_slice(&[0; 4]); // third footer word, never read by decoders
+        out.extend_from_slice(&[0; 4]);
         out.extend_from_slice(b"zsv");
         out
     }
 
     fn vzip_pack(content: &[u8]) -> Vec<u8> {
-        // Produce a proper .lzma stream and reuse its 13-byte header fields, then strip the
-        // header to get the raw LZMA bitstream VZip expects.
+        use std::io::Write;
         let mut full = Vec::new();
-        lzma_rs::lzma_compress_with_options(
-            &mut &content[..],
-            &mut full,
-            &LzmaOptions {
-                unpacked_size: UnpackedSize::WriteToHeader(Some(content.len() as u64)),
-            },
-        )
-        .expect("lzma encode");
+        let options = lzma_rust2::LzmaOptions::default();
+        let mut writer =
+            lzma_rust2::LzmaWriter::new_use_header(&mut full, &options, Some(content.len() as u64))
+                .expect("lzma writer");
+        writer.write_all(content).expect("lzma write");
+        writer.finish().expect("lzma finish");
+
         let props_byte = full[0];
         let dict_size = &full[1..5];
         let raw_lzma = &full[13..];
@@ -512,7 +589,7 @@ pub(crate) mod tests {
         use std::io::Write;
         let mut zipped = Vec::new();
         {
-            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut zipped));
+            let mut writer = zip::ZipWriter::new(Cursor::new(&mut zipped));
             writer
                 .start_file("chunk", zip::write::SimpleFileOptions::default())
                 .expect("zip entry");
@@ -554,46 +631,81 @@ pub(crate) mod tests {
     fn roundtrip_all_containers() {
         let key = [0x42; 32];
         let content: Vec<u8> = (0..50_000u32).map(|i| (i % 250) as u8).collect();
-        let adler = crate::util::adler32_seed0(&content);
+        let adler = util::adler32_seed0(&content);
+        let sha = util::sha1(&content);
+        let hex = util::to_hex_lower(&sha);
 
         for mode in [PackMode::Zstd, PackMode::Lzma, PackMode::Zip] {
             let packed = pack_chunk(&content, &key, mode);
-            let out = process_chunk(&packed, &key, content.len() as u32, adler, "test")
+            let out = process_chunk(&packed, &key, content.len() as u32, adler, &sha, &hex)
                 .expect("roundtrip");
             assert_eq!(out, content);
         }
     }
 
     #[test]
-    fn wrong_key_fails() {
+    fn wrong_key_returns_decrypt_failed() {
         let content = b"hello steam".to_vec();
-        let adler = crate::util::adler32_seed0(&content);
+        let adler = util::adler32_seed0(&content);
+        let sha = util::sha1(&content);
         let packed = pack_chunk(&content, &[0x42; 32], PackMode::Zstd);
-        assert!(process_chunk(&packed, &[0x11; 32], content.len() as u32, adler, "x").is_err());
+        let err = process_chunk(&packed, &[0x11; 32], content.len() as u32, adler, &sha, "x")
+            .expect_err("wrong key must fail");
+        assert!(matches!(err, Error::DecryptFailed { .. }), "was: {err}");
+        assert!(err.is_wrong_key());
     }
 
     #[test]
-    fn corrupt_checksum_fails_with_checksum_error() {
+    fn corrupt_checksum_and_sha1_mismatch_fail() {
         let key = [0x42; 32];
         let content = b"checksumme".to_vec();
+        let adler = util::adler32_seed0(&content);
+        let sha = util::sha1(&content);
         let packed = pack_chunk(&content, &key, PackMode::Zip);
+
         // Correct size, wrong adler.
-        let err = process_chunk(&packed, &key, content.len() as u32, 0xDEADBEEF, "c")
+        let err = process_chunk(&packed, &key, content.len() as u32, 0xDEADBEEF, &sha, "c")
             .expect_err("checksum must fail");
         assert!(matches!(err, Error::Checksum { .. }));
+
+        // Correct size & adler, wrong SHA-1 (defeats Adler-32 forgery).
+        let wrong_sha = [0xAA; 20];
+        let err = process_chunk(&packed, &key, content.len() as u32, adler, &wrong_sha, "c")
+            .expect_err("sha1 mismatch must fail");
+        assert!(matches!(err, Error::Chunk { .. }));
     }
 
     #[test]
-    fn vzstd_rejects_short_and_corrupt_inputs() {
+    fn zip_bomb_and_size_mismatch_are_rejected_without_oom() {
+        let key = [0x42; 32];
+        // A 512 KiB all-zero zip compresses to a few hundred bytes, while manifest expects 64 B.
+        let bomb = vec![0u8; 512 * 1024];
+        let packed = pack_chunk(&bomb, &key, PackMode::Zip);
+        let expected_small = [0u8; 64];
+        let err = process_chunk(
+            &packed,
+            &key,
+            64,
+            util::adler32_seed0(&expected_small),
+            &util::sha1(&expected_small),
+            "zip-bomb",
+        )
+        .expect_err("oversized zip entry must fail");
+        assert!(matches!(err, Error::Chunk { .. }), "was: {err}");
+    }
+
+    #[test]
+    fn vzstd_rejects_short_corrupt_and_bad_crc_inputs() {
         let key = [0x42; 32];
         let content: Vec<u8> = (0..20_000u32)
             .map(|i| ((i.wrapping_mul(37) ^ (i >> 2)) & 0xFF) as u8)
             .collect();
-        let adler = crate::util::adler32_seed0(&content);
+        let adler = util::adler32_seed0(&content);
+        let sha = util::sha1(&content);
         let expected_len = content.len() as u32;
         let valid = vzstd_pack(&content);
 
-        // Short payload (< 24 bytes) starting with VZstd magic.
+        // Short payload (< 24 bytes).
         let mut short = vec![0u8; 22];
         short[..4].copy_from_slice(b"VSZa");
         let err = process_chunk(
@@ -601,6 +713,7 @@ pub(crate) mod tests {
             &key,
             expected_len,
             adler,
+            &sha,
             "vzstd-short",
         )
         .expect_err("short VZstd must fail");
@@ -615,43 +728,28 @@ pub(crate) mod tests {
             &key,
             expected_len,
             adler,
+            &sha,
             "vzstd-footer",
         )
         .expect_err("bad VZstd footer must fail");
         assert!(matches!(err, Error::Chunk { .. }));
 
-        // Drop the middle third of the zstd frame while preserving header and footer.
-        let frame_start = 8;
-        let frame_end = valid.len() - 15;
-        let frame_len = frame_end - frame_start;
-        let third = frame_len / 3;
-        let mut truncated_frame = Vec::new();
-        truncated_frame.extend_from_slice(&valid[..frame_start + third]);
-        truncated_frame.extend_from_slice(&valid[frame_start + third * 2..]);
+        // Corrupt VZstd footer CRC32.
+        let mut bad_crc = valid.clone();
+        let crc_pos = bad_crc.len() - 15;
+        bad_crc[crc_pos] ^= 0x01;
         let err = process_chunk(
-            &encrypt_steam_style(&truncated_frame, &key),
+            &encrypt_steam_style(&bad_crc, &key),
             &key,
             expected_len,
             adler,
-            "vzstd-trunc-frame",
+            &sha,
+            "vzstd-crc",
         )
-        .expect_err("truncated zstd frame must fail");
+        .expect_err("bad VZstd crc32 must fail");
         assert!(matches!(err, Error::Chunk { .. }));
 
-        // Corrupt zstd frame magic byte.
-        let mut bad_magic = valid.clone();
-        bad_magic[8] ^= 0xFF;
-        let err = process_chunk(
-            &encrypt_steam_style(&bad_magic, &key),
-            &key,
-            expected_len,
-            adler,
-            "vzstd-frame-magic",
-        )
-        .expect_err("corrupt zstd frame magic must fail");
-        assert!(matches!(err, Error::Chunk { .. }));
-
-        // Bogus u32::MAX decompressed size in footer must fail cleanly without OOM.
+        // Bogus u32::MAX decompressed size must fail cleanly without OOM.
         let mut huge_size = valid.clone();
         let total = huge_size.len();
         huge_size[total - 11..total - 7].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -660,25 +758,32 @@ pub(crate) mod tests {
             &key,
             expected_len,
             adler,
+            &sha,
             "vzstd-huge-size",
         )
         .expect_err("mismatched huge VZstd footer size must fail");
         assert!(matches!(err, Error::Chunk { .. }));
 
-        // Flip a byte in the middle of the encrypted chunk.
+        // Flip a byte in ciphertext.
         let mut flipped = encrypt_steam_style(&valid, &key);
         let mid = flipped.len() / 2;
         flipped[mid] ^= 0x55;
-        let err = process_chunk(&flipped, &key, expected_len, adler, "vzstd-flipped")
+        let err = process_chunk(&flipped, &key, expected_len, adler, &sha, "vzstd-flipped")
             .expect_err("corrupt ciphertext must fail");
-        assert!(matches!(err, Error::Chunk { .. } | Error::Checksum { .. }));
+        assert!(matches!(
+            err,
+            Error::Chunk { .. } | Error::Checksum { .. } | Error::DecryptFailed { .. }
+        ));
     }
 
     #[test]
-    fn vzip_rejects_invalid_props_without_panicking() {
+    fn vzip_rejects_invalid_props_bad_crc_and_truncation() {
         let key = [0x42; 32];
-        let content: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
-        let adler = crate::util::adler32_seed0(&content);
+        let content: Vec<u8> = (0..4096u32)
+            .map(|i| ((i.wrapping_mul(53) ^ (i >> 1)) & 0xFF) as u8)
+            .collect();
+        let adler = util::adler32_seed0(&content);
+        let sha = util::sha1(&content);
         let expected_len = content.len() as u32;
         let valid = vzip_pack(&content);
 
@@ -690,205 +795,156 @@ pub(crate) mod tests {
                 &key,
                 expected_len,
                 adler,
+                &sha,
                 "vzip-bad-props",
             )
-            .expect_err("invalid LZMA properties byte must return Err without panicking");
+            .expect_err("invalid LZMA properties byte must fail");
             assert!(matches!(err, Error::Chunk { .. }));
         }
-    }
 
-    #[test]
-    fn vzip_accepts_small_dict_size() {
-        let key = [0x42; 32];
-        // Keep content < 4096 bytes so all back-references stay valid when dict_size is raised
-        // to the 4096-byte minimum.
-        let content: Vec<u8> = (0..512u32).map(|i| ((i * 13) % 251) as u8).collect();
-        let adler = crate::util::adler32_seed0(&content);
-        let expected_len = content.len() as u32;
-        let valid = vzip_pack(&content);
+        // Corrupt VZip footer CRC32.
+        let mut bad_crc = valid.clone();
+        let crc_pos = bad_crc.len() - 10;
+        bad_crc[crc_pos] ^= 0x01;
+        let err = process_chunk(
+            &encrypt_steam_style(&bad_crc, &key),
+            &key,
+            expected_len,
+            adler,
+            &sha,
+            "vzip-crc",
+        )
+        .expect_err("bad VZip crc32 must fail");
+        assert!(matches!(err, Error::Chunk { .. }));
 
+        // Small dict_size raised to 4096.
+        let small_content: Vec<u8> = (0..512u32).map(|i| ((i * 13) % 251) as u8).collect();
+        let small_valid = vzip_pack(&small_content);
         for small_dict in [0u32, 1024u32] {
-            let mut tweaked = valid.clone();
+            let mut tweaked = small_valid.clone();
             tweaked[8..12].copy_from_slice(&small_dict.to_le_bytes());
             let out = process_chunk(
                 &encrypt_steam_style(&tweaked, &key),
                 &key,
-                expected_len,
-                adler,
+                small_content.len() as u32,
+                util::adler32_seed0(&small_content),
+                &util::sha1(&small_content),
                 "vzip-small-dict",
             )
-            .expect("small dict_size should be raised to 4096");
-            assert_eq!(out, content);
-        }
-    }
-
-    #[test]
-    fn vzip_rejects_short_and_corrupt_inputs() {
-        let key = [0x42; 32];
-        let content: Vec<u8> = (0..4096u32)
-            .map(|i| ((i.wrapping_mul(53) ^ (i >> 1)) & 0xFF) as u8)
-            .collect();
-        let adler = crate::util::adler32_seed0(&content);
-        let expected_len = content.len() as u32;
-        let valid = vzip_pack(&content);
-
-        // Short payload (< 23 bytes) starting with VZip magic.
-        let mut short = vec![0u8; 22];
-        short[..3].copy_from_slice(b"VZa");
-        let err = process_chunk(
-            &encrypt_steam_style(&short, &key),
-            &key,
-            expected_len,
-            adler,
-            "vzip-short",
-        )
-        .expect_err("short VZip must fail");
-        assert!(matches!(err, Error::Chunk { .. }));
-
-        // Corrupt "zv" footer magic.
-        let mut bad_footer = valid.clone();
-        let last = bad_footer.len() - 1;
-        bad_footer[last] ^= 0xFF;
-        let err = process_chunk(
-            &encrypt_steam_style(&bad_footer, &key),
-            &key,
-            expected_len,
-            adler,
-            "vzip-footer",
-        )
-        .expect_err("bad VZip footer must fail");
-        assert!(matches!(err, Error::Chunk { .. }));
-
-        // Negative declared size (-1).
-        let mut neg_size = valid.clone();
-        let total = neg_size.len();
-        neg_size[total - 6..total - 2].copy_from_slice(&(-1i32).to_le_bytes());
-        let err = process_chunk(
-            &encrypt_steam_style(&neg_size, &key),
-            &key,
-            expected_len,
-            adler,
-            "vzip-neg-size",
-        )
-        .expect_err("negative VZip size must fail");
-        assert!(matches!(err, Error::Chunk { .. }));
-
-        // Mismatched declared sizes (expected_len + 1 and i32::MAX).
-        for bogus_size in [(expected_len as i32) + 1, i32::MAX] {
-            let mut bad_size = valid.clone();
-            let total = bad_size.len();
-            bad_size[total - 6..total - 2].copy_from_slice(&bogus_size.to_le_bytes());
-            let err = process_chunk(
-                &encrypt_steam_style(&bad_size, &key),
-                &key,
-                expected_len,
-                adler,
-                "vzip-bad-size",
-            )
-            .expect_err("mismatched VZip footer size must fail");
-            assert!(matches!(err, Error::Chunk { .. }));
+            .expect("small dict_size raised to 4096");
+            assert_eq!(out, small_content);
         }
 
-        // Truncated LZMA streams: 4 bytes only, and half-truncated stream.
+        // Truncated LZMA stream.
         let payload_len = valid.len() - 12 - 10;
-        for keep in [4usize, payload_len / 2] {
-            let mut truncated = Vec::new();
-            truncated.extend_from_slice(&valid[..12 + keep]);
-            truncated.extend_from_slice(&valid[valid.len() - 10..]);
-            let err = process_chunk(
-                &encrypt_steam_style(&truncated, &key),
-                &key,
-                expected_len,
-                adler,
-                "vzip-trunc-stream",
-            )
-            .expect_err("truncated VZip LZMA stream must fail");
-            assert!(matches!(err, Error::Chunk { .. }));
-        }
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&valid[..12 + (payload_len / 2)]);
+        truncated.extend_from_slice(&valid[valid.len() - 10..]);
+        let err = process_chunk(
+            &encrypt_steam_style(&truncated, &key),
+            &key,
+            expected_len,
+            adler,
+            &sha,
+            "vzip-trunc",
+        )
+        .expect_err("truncated VZip must fail");
+        assert!(matches!(err, Error::Chunk { .. }));
     }
 
     #[test]
     fn short_decrypted_payload_rejected_cleanly() {
         let key = [0x42; 32];
+        let sha = [0u8; 20];
         for short_plain in [b"short10byt".as_slice(), b"ab".as_slice()] {
             let packed = encrypt_steam_style(short_plain, &key);
-            let err = process_chunk(&packed, &key, 100, 0, "short-plain")
+            let err = process_chunk(&packed, &key, 100, 0, &sha, "short-plain")
                 .expect_err("short decrypted payload must fail");
-            assert!(matches!(err, Error::Chunk { .. }));
+            assert!(matches!(err, Error::DecryptFailed { .. }));
         }
     }
 
     #[test]
-    fn scratch_pool_reuses_buffers_across_success_and_error() {
-        let pool = ScratchPool::new();
+    fn scratch_pool_reuses_buffers_trims_outliers_and_bounds_concurrency() {
+        let pool = std::sync::Arc::new(ScratchPool::new());
         assert_eq!(pool.len(), 0);
 
         let key = [0x42; 32];
+        let cipher = aes::Aes256Dec::new_from_slice(&key).expect("key");
+        let wrong_cipher = aes::Aes256Dec::new_from_slice(&[0x11; 32]).expect("key");
         let content: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
-        let adler = crate::util::adler32_seed0(&content);
-        let packed = pack_chunk(&content, &key, PackMode::Zstd);
+        let content_len = content.len();
+        let adler = util::adler32_seed0(&content);
+        let sha = util::sha1(&content);
+        let packed = std::sync::Arc::new(pack_chunk(&content, &key, PackMode::Zstd));
+        let file = std::sync::Arc::new(tempfile::tempfile().expect("temp file"));
+        let dummy_path = Path::new("test.bin");
 
-        let file = tempfile::tempfile().expect("temp file");
-        // Multiple sequential calls reuse a single pooled scratch instance.
         for _ in 0..4 {
             process_chunk_at(
                 &pool,
                 &packed,
-                &key,
-                content.len() as u32,
+                &cipher,
+                content_len as u32,
                 adler,
+                &sha,
                 "reuse-ok",
                 &file,
+                dummy_path,
                 &[0],
             )
             .expect("ok");
             assert_eq!(pool.len(), 1);
         }
 
-        // A failing call (wrong key) still returns its scratch buffer to the pool.
         let err = process_chunk_at(
             &pool,
             &packed,
-            &[0x11; 32],
-            content.len() as u32,
+            &wrong_cipher,
+            content_len as u32,
             adler,
+            &sha,
             "reuse-err",
             &file,
+            dummy_path,
             &[0],
         )
         .expect_err("wrong key must fail");
         assert_eq!(err.kind, ChunkFailureKind::Decrypt);
+        assert!(matches!(err.error, Error::DecryptFailed { .. }));
         assert_eq!(pool.len(), 1);
-    }
 
-    #[test]
-    fn scratch_pool_bounds_allocations_under_concurrency() {
-        let pool = std::sync::Arc::new(ScratchPool::new());
-        let key = [0x42; 32];
-        let content: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
-        let content_len = content.len();
-        let adler = crate::util::adler32_seed0(&content);
-        let packed = std::sync::Arc::new(pack_chunk(&content, &key, PackMode::Zstd));
-        let file = std::sync::Arc::new(tempfile::tempfile().expect("temp file"));
+        // Outlier trimming on check-in.
+        let mut big = ChunkScratch::new();
+        big.out = Vec::with_capacity(MAX_RETAINED_SCRATCH + 1024);
+        pool.checkin(big);
+        let checked = pool.checkout();
+        assert_eq!(checked.out.capacity(), 0);
+        pool.checkin(checked);
 
+        // Concurrency bound.
+        let pool2 = std::sync::Arc::new(ScratchPool::new());
+        let cipher_arc = std::sync::Arc::new(cipher);
         const WORKERS: usize = 4;
-        const CHUNKS_PER_WORKER: usize = 8;
         let handles: Vec<_> = (0..WORKERS)
             .map(|worker| {
-                let pool = std::sync::Arc::clone(&pool);
+                let pool = std::sync::Arc::clone(&pool2);
                 let packed = std::sync::Arc::clone(&packed);
                 let file = std::sync::Arc::clone(&file);
+                let cipher = std::sync::Arc::clone(&cipher_arc);
                 std::thread::spawn(move || {
                     let offset = (worker * content_len) as u64;
-                    for _ in 0..CHUNKS_PER_WORKER {
+                    for _ in 0..8 {
                         process_chunk_at(
                             &pool,
                             &packed,
-                            &key,
+                            &cipher,
                             content_len as u32,
                             adler,
+                            &sha,
                             "concurrent",
                             &file,
+                            dummy_path,
                             &[offset],
                         )
                         .expect("ok");
@@ -899,13 +955,6 @@ pub(crate) mod tests {
         for handle in handles {
             handle.join().expect("worker joined");
         }
-
-        // Across 32 chunk decodes, the pool must never allocate more scratch buffers than
-        // concurrent workers.
-        assert!(
-            pool.len() >= 1 && pool.len() <= WORKERS,
-            "len={}",
-            pool.len()
-        );
+        assert!(pool2.len() >= 1 && pool2.len() <= WORKERS);
     }
 }

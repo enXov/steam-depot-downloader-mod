@@ -1,6 +1,6 @@
 [package]
 name = "steam-depot-downloader-mod"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Rust library for downloading Steam depot content with user-supplied depot keys and manifest files - embeddable in GUIs, CLIs and services alike."
@@ -9,28 +9,36 @@ repository = "https://github.com/enXov/steam-depot-downloader-mod"
 readme = "README.md"
 keywords = ["steam", "depot", "downloader", "cdn", "valve"]
 categories = ["network-programming", "filesystem"]
-# Test fixtures (real manifests + depot keys) are for development only - they stay in the
-# repository but are not redistributed through crates.io.
-exclude = ["tests/fixtures"]
+include = ["src/**", "LICENSE", "README.md", "Cargo.toml"]
+
+[features]
+default = ["rustls", "system-proxy"]
+rustls = ["reqwest/rustls"]
+rustls-no-provider = ["reqwest/rustls-no-provider"]
+native-tls = ["reqwest/native-tls"]
+system-proxy = ["reqwest/system-proxy"]
 
 [dependencies]
 steam-protobuf-rs = { version = "0.1" }
 prost = "0.14"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "io-util", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "sync", "fs", "time", "macros"] }
 tokio-util = "0.7"
-futures = "0.3"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "system-proxy"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+reqwest = { version = "0.13", default-features = false }
 # The chunk hand-off between reqwest and the decrypt/decompress step: `Bytes` lets a body
 # change hands without a second copy into an owned Vec.
 bytes = "1"
+url = "2"
 aes = "0.9"
 cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+zeroize = "1"
 sha1 = "0.11"
+crc32fast = "1"
 simd-adler32 = "0.3"
 base64 = "0.23"
-zstd = "0.14"
-lzma-rs = { version = "0.3", features = ["raw_decoder"] }
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zstd = { version = "0.14", default-features = false }
+lzma-rust2 = { version = "0.16", default-features = false, features = ["std"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -42,9 +50,9 @@ serde_json = "1"
 webpki-root-certs = "1"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "encoder"] }
 tempfile = "3"
-crc32fast = "1"
 wiremock = "0.6"
 
 # ── Rust Lints ────────────────────────────────────────────────────────────────
