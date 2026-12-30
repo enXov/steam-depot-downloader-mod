@@ -37,7 +37,7 @@ crc32fast = "1"
 simd-adler32 = "0.3"
 base64 = "0.23"
 zstd = { version = "0.14", default-features = false }
-lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
+xz-native = { version = "1", default-features = false, features = ["std"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -51,7 +51,6 @@ webpki-root-certs = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread"] }
-lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "encoder"] }
 tempfile = "3"
 wiremock = "0.6"
 
